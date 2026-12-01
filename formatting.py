@@ -17,10 +17,10 @@ import identicon
 BASE_URL = os.getenv("BASE_URL", "https://deltachat.id").rstrip("/")
 
 
-def _allowed_hosts() -> set:
+def _allowed_hosts(configured: str) -> set:
     """Hosts the pages may print as their own address: the configured base URL's and ALLOWED_HOSTS."""
     hosts = {h.strip().lower() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()}
-    for url in (BASE_URL, database.get_config("base_url") or ""):
+    for url in (BASE_URL, configured):
         host = urlsplit(url).netloc.lower()
         if host:
             hosts.add(host)
@@ -36,7 +36,7 @@ def get_request_base_url(request: Request) -> str:
     sees in the page and in cached cards."""
     configured = (database.get_config("base_url") or BASE_URL).rstrip("/")
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
-    if not host or host not in _allowed_hosts():
+    if not host or host not in _allowed_hosts(configured):
         return configured
     scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
     if scheme not in ("http", "https"):

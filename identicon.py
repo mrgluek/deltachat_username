@@ -71,6 +71,7 @@ class _CardCache:
         self.max_items = max_items
         self._items: "OrderedDict[str, Any]" = OrderedDict()
         self._by_name: Dict[str, set] = {}
+        self._name_of: Dict[str, str] = {}
         self._lock = threading.Lock()
 
     def get(self, key: str):
@@ -85,19 +86,26 @@ class _CardCache:
             self._items[key] = value
             self._items.move_to_end(key)
             self._by_name.setdefault(username, set()).add(key)
+            self._name_of[key] = username
             while len(self._items) > self.max_items:
                 old_key, _ = self._items.popitem(last=False)
-                for keys in self._by_name.values():
+                owner = self._name_of.pop(old_key, None)
+                keys = self._by_name.get(owner)
+                if keys is not None:
                     keys.discard(old_key)
+                    if not keys:
+                        del self._by_name[owner]
 
     def drop(self, username: Optional[str] = None) -> None:
         with self._lock:
             if username is None:
                 self._items.clear()
                 self._by_name.clear()
+                self._name_of.clear()
                 return
             for key in self._by_name.pop(username.strip().lower(), ()):
                 self._items.pop(key, None)
+                self._name_of.pop(key, None)
 
     def __len__(self) -> int:
         return len(self._items)

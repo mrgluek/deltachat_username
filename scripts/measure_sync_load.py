@@ -76,8 +76,8 @@ measure("hourly sync, next pass (nothing changed)", lambda: contact_sync.sync_al
 
 # Messages: the sender is the claim's owner, as on the event thread. The running bot has the admin
 # cache on; the old code has no such switch.
-if hasattr(database, "enable_admin_cache"):
-    database.enable_admin_cache()
+if hasattr(database, "enable_config_cache"):
+    database.enable_config_cache()
 database.set_admin_email("admin@example.net")
 database.set_admin_fingerprint("DEC0E8D11FC4686F2C715C56F8C9AD699BC19AD8")
 

@@ -56,6 +56,7 @@ from commands import (
     username_command,
     link_command,
     unlink_command,
+    verify_command,
     on_new_message,
     url_command,
     inviteurl_command,
@@ -121,7 +122,7 @@ def on_init(bot, args):
 
 @dc_cli.on_start
 def on_start(bot, _args):
-    database.enable_admin_cache()
+    database.enable_config_cache()
     setup_custom_command_parser(bot, ["user", "usernamebot"])
     bot.logger.info(f"🚀 Delta Chat Username Bot v{VERSION} is now fully running. Waiting for events...")
 

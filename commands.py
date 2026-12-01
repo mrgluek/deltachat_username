@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -77,6 +78,7 @@ def get_help_text(bot, accid: int, from_id: int) -> str:
         help_text += (
             f"**Admin Commands:**\n"
             f"/unlink <name> — Force unlink a registered username\n"
+            f"/verify <name> — Mark an old claim as verified (shown in the lookup API)\n"
             f"/link <name> <url> — Admin custom link binding\n"
             f"/inviteurl <url> — Set invite base domain (e.g. https://i.gluek.info/#)\n"
             f"/url <url> — Set bot public short domain URL\n"
@@ -157,12 +159,12 @@ def _claim_is_owned(claim: dict, accid: int, chat_id: int, sender_fp, group: boo
 
 def _chat_claim(bot, accid: int, msg, is_group: bool):
     """The claim this chat owns, or None."""
-    claim = database.get_username_by_chat(msg.chat_id, account_id=accid)
+    sender_fp = None
+    if not is_group:
+        sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
+    claim = database.get_username_by_chat(msg.chat_id, account_id=accid, key_fingerprint=sender_fp)
     if not claim:
         return None
-    sender_fp = None
-    if not is_group and claim.get("owner_fingerprint"):
-        sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
     return claim if _claim_is_owned(claim, accid, msg.chat_id, sender_fp, is_group) else None
 
 
@@ -476,6 +478,12 @@ def link_command(bot, accid, event):
             reply("⏳ Too many username changes. Please try again later.")
             return
         contact = bot.rpc.get_contact(accid, msg.from_id)
+        # Nothing the sender typed survives in the address and relay fields: start from the contact's address
+        invite_url, _changed = identicon.update_invite_link_contact_info(
+            re.sub(r"&r=[^&]*", "", invite_url),
+            new_email=getattr(contact, "address", ""),
+            allow_chat_links=True,
+        )
         invite_url, _changed = identicon.update_invite_link_contact_info(
             invite_url,
             new_email=getattr(contact, "address", ""),
@@ -488,7 +496,8 @@ def link_command(bot, accid, event):
 
     meta = identicon.parse_invite_metadata(invite_url, light=True)
     is_channel_or_group = meta.get("target_type") in ("channel", "group")
-    prev_claim = database.get_username_by_chat(msg.chat_id, account_id=accid)
+    # the chat's claim of this sender's key; a claim of another key in the same chat id is left alone
+    prev_claim = database.get_username_by_chat(msg.chat_id, account_id=accid, key_fingerprint=sender_fp)
 
     owner = {
         "verified": True,
@@ -602,6 +611,32 @@ def unlink_command(bot, accid, event):
             msg.chat_id,
             MsgData(text="You don't have a registered username linked to this chat."),
         )
+
+
+@dc_cli.on(events.NewMessage(command="/verify"))
+def verify_command(bot, accid, event):
+    """Admin: mark a claim as verified by hand. Claims made before 1.19.0 whose link carries neither the
+    claimant's key nor the bot's own (so the sync cannot verify them) are hidden from the lookup API until
+    the admin vouches for them here."""
+    msg = event.msg
+    if not _is_dc_admin(bot, accid, msg.from_id):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
+        return
+    parts = event.payload.split()
+    if not parts:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /verify <username>"))
+        return
+    name = parts[0].lower()
+    claim = database.get_username_claim(name)
+    if not claim:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Username `{name}` not found."))
+        return
+    update = {"username": name, "verified": True}
+    if claim.get("owner_kind") != "group":
+        update["owner_kind"] = "admin"  # set by the admin: the sync must not judge it again
+    database.apply_sync_updates([update])
+    identicon.clear_png_cache(name)
+    _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ `{name}` is now marked as verified."))
 
 
 @dc_cli.on(events.NewMessage)

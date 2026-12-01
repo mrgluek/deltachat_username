@@ -33,6 +33,10 @@ CONTACT_BATCH = 200
 MESSAGE_SYNC_MIN_INTERVAL = 300
 _last_message_sync: Dict[tuple, float] = {}
 
+# A claim whose chat cannot be resolved (deleted chat) is tried again after this long, not every pass
+UNRESOLVED_RETRY_SECONDS = 86400
+_unresolved_until: Dict[tuple, float] = {}
+
 # Contact ids up to this one are special (self, info, device...) in the core
 _LAST_SPECIAL_CONTACT_ID = 9
 
@@ -94,6 +98,11 @@ def evaluate_claim(claim: dict, contact, info: str, self_fp: Optional[str], cont
     return update
 
 
+def _expect(row: dict) -> dict:
+    """What the claim looked like when it was read: the write is skipped if it changed meanwhile."""
+    return {"expect_chat": row.get("claimed_by_chat_id"), "expect_link": row.get("invite_link")}
+
+
 def _apply(updates: List[dict], logger=None) -> int:
     """Write updates in one transaction and drop the cached cards of the names that changed."""
     if not updates:
@@ -127,6 +136,7 @@ def sync_claim(bot, accid: int, claim: dict, contact_id: int) -> bool:
     if not update:
         return False
     update["username"] = claim["username"]
+    update.update(_expect(claim))
     return bool(_apply([update], bot.logger))
 
 
@@ -145,6 +155,10 @@ def sync_message(bot, accid: int, chat_id: int, from_id: int) -> bool:
     _last_message_sync[key] = now
     claim = database.get_username_by_chat(str(chat_id), account_id=accid)
     if not claim or not claim.get("invite_link"):
+        return False
+    # Judge a claim only by its own owner's messages (a stranger in a recycled chat id must not be able
+    # to make a key mismatch that unverifies someone else's claim)
+    if claim.get("owner_contact_id") and claim["owner_contact_id"] != from_id:
         return False
     return sync_claim(bot, accid, claim, from_id)
 
@@ -192,10 +206,20 @@ def sync_all_claims(bot, accid: int) -> int:
         kind = row.get("owner_kind")
         try:
             if kind is None:
-                contact_id = _single_contact_id(bot, accid, int(row["claimed_by_chat_id"]))
+                retry_key = (accid, username)
+                if _unresolved_until.get(retry_key, 0) > time.monotonic():
+                    continue
+                try:
+                    contact_id = _single_contact_id(bot, accid, int(row["claimed_by_chat_id"]))
+                except Exception:
+                    _unresolved_until[retry_key] = time.monotonic() + UNRESOLVED_RETRY_SECONDS
+                    raise
                 kind = "contact" if contact_id else "group"
                 row["owner_kind"], row["owner_contact_id"] = kind, contact_id
-                updates.append({"username": username, "owner_kind": kind, "owner_contact_id": contact_id})
+                updates.append({
+                    "username": username, "owner_kind": kind, "owner_contact_id": contact_id,
+                    "owner_account_id": accid, **_expect(row),
+                })
             meta = _link_summary(row.get("invite_link") or "")
             if not meta.get("fingerprint"):
                 continue
@@ -205,7 +229,7 @@ def sync_all_claims(bot, accid: int) -> int:
                     if self_fp is None:
                         self_fp = dc_fingerprint.get_self_fingerprint(bot.rpc, accid) or ""
                     if self_fp and meta["fingerprint"] == self_fp:
-                        updates.append({"username": username, "verified": True})
+                        updates.append({"username": username, "verified": True, **_expect(row)})
                 continue
             if not row.get("owner_contact_id"):
                 continue
@@ -230,6 +254,7 @@ def sync_all_claims(bot, accid: int) -> int:
                 continue
             if update:
                 update["username"] = row["username"]
+                update.update(_expect(row))
                 updates.append(update)
 
     return _apply(updates, bot.logger)

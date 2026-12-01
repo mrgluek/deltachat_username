@@ -38,7 +38,7 @@ services:
       - CARD_QUEUE_LIMIT
       - RENDER_CONCURRENCY
       - RESERVED_USERNAMES
-      - ADMIN_CACHE_TTL
+      - CONFIG_CACHE_TTL
     # Hardening: the web server and image code share a process with the account keys
     read_only: true
     tmpfs:

@@ -98,27 +98,28 @@ def init_db():
             conn.close()
 
 
-# The admin address and key are read on every incoming message and command. The running bot caches
-# them for a few seconds (enable_admin_cache(), called at start; set_admin.py runs in another
-# process, so it cannot invalidate this cache: a change there takes effect after at most
-# ADMIN_CACHE_TTL seconds). Off (0) until enabled, so that tests and scripts always read the table.
-ADMIN_CACHE_TTL = 0.0
-_ADMIN_KEYS = ("admin_dc_email", "admin_dc_fingerprint")
-_admin_cache: Dict[str, tuple] = {}
+# The admin address and key and the two base URLs are read on every incoming message, command and page
+# request. The running bot caches them for a few seconds (enable_config_cache(), called at start;
+# set_admin.py runs in another process, so it cannot invalidate this cache: a change there takes effect
+# after at most CONFIG_CACHE_TTL seconds). Off (0) until enabled, so that tests and scripts always
+# read the table.
+CONFIG_CACHE_TTL = 0.0
+_CACHED_KEYS = ("admin_dc_email", "admin_dc_fingerprint", "base_url", "invite_base_url")
+_config_cache: Dict[str, tuple] = {}
 
 
-def enable_admin_cache(ttl: Optional[float] = None):
-    global ADMIN_CACHE_TTL
-    ADMIN_CACHE_TTL = float(os.getenv("ADMIN_CACHE_TTL", "30")) if ttl is None else float(ttl)
-    _admin_cache.clear()
+def enable_config_cache(ttl: Optional[float] = None):
+    global CONFIG_CACHE_TTL
+    CONFIG_CACHE_TTL = float(os.getenv("CONFIG_CACHE_TTL", "30")) if ttl is None else float(ttl)
+    _config_cache.clear()
 
 
 def invalidate_config_cache():
-    _admin_cache.clear()
+    _config_cache.clear()
 
 
 def set_config(key: str, value: str):
-    _admin_cache.pop(key, None)
+    _config_cache.pop(key, None)
     with _lock:
         conn = get_connection()
         try:
@@ -130,12 +131,12 @@ def set_config(key: str, value: str):
 
 
 def get_config(key: str) -> Optional[str]:
-    if key in _ADMIN_KEYS and ADMIN_CACHE_TTL > 0:
-        hit = _admin_cache.get(key)
-        if hit and time.monotonic() - hit[0] < ADMIN_CACHE_TTL:
+    if key in _CACHED_KEYS and CONFIG_CACHE_TTL > 0:
+        hit = _config_cache.get(key)
+        if hit and time.monotonic() - hit[0] < CONFIG_CACHE_TTL:
             return hit[1]
         value = _read_config(key)
-        _admin_cache[key] = (time.monotonic(), value)
+        _config_cache[key] = (time.monotonic(), value)
         return value
     return _read_config(key)
 
@@ -231,9 +232,20 @@ def _owner_scope_sql(account_id: Optional[int]) -> tuple:
     return " AND (owner_account_id IS NULL OR owner_account_id = ?)", (int(account_id),)
 
 
-def get_username_by_chat(chat_id: str, account_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+def _key_scope_sql(key_fingerprint: Optional[str]) -> tuple:
+    """SQL and args limiting a lookup in a 1:1 chat to the claims of one key (and old rows without a key)."""
+    if not key_fingerprint:
+        return "", ()
+    return " AND (owner_fingerprint IS NULL OR owner_fingerprint = ?)", (key_fingerprint.upper(),)
+
+
+def get_username_by_chat(
+    chat_id: str, account_id: Optional[int] = None, key_fingerprint: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     str_chat_id = str(chat_id)
     scope_sql, scope_args = _owner_scope_sql(account_id)
+    key_sql, key_args = _key_scope_sql(key_fingerprint)
+    scope_sql, scope_args = scope_sql + key_sql, scope_args + key_args
     with _lock:
         conn = get_connection()
         try:
@@ -279,6 +291,9 @@ def claim_username(
     str_chat_id = str(chat_id)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     scope_sql, scope_args = _owner_scope_sql(owner_account_id)
+    # A claim of a 1:1 chat replaces only that chat's claims of the same key (or without a key): a
+    # stranger who ends up with a recycled chat id must not delete the previous owner's claim
+    key_sql, key_args = _key_scope_sql(owner_fingerprint if owner_kind == "contact" else None)
 
     with _lock:
         conn = get_connection()
@@ -292,7 +307,10 @@ def claim_username(
             )
             row = cursor.fetchone()
             linked_at = (row[0] if row else None) or now_iso
-            cursor.execute("DELETE FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql, (str_chat_id, *scope_args))
+            cursor.execute(
+                "DELETE FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql + key_sql,
+                (str_chat_id, *scope_args, *key_args),
+            )
             cursor.execute(
                 """
                 INSERT INTO usernames (username, invite_link, claimed_by_chat_id, updated_at, linked_at,
@@ -370,7 +388,10 @@ def apply_sync_updates(updates: List[Dict[str, Any]]) -> int:
     """Write the results of one contact sync pass in a single connection and transaction.
 
     Each update has `username` and any of: invite_link (also moves updated_at), verified,
-    owner_kind, owner_contact_id, owner_fingerprint. Returns how many rows changed."""
+    owner_kind, owner_contact_id, owner_fingerprint, owner_account_id. An update that carries
+    `expect_chat` and `expect_link` (what the pass read) only applies if the row still has them:
+    a pass takes seconds, and a claim changed meanwhile must not be overwritten with stale data.
+    Returns how many rows changed."""
     if not updates:
         return 0
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -384,15 +405,17 @@ def apply_sync_updates(updates: List[Dict[str, Any]]) -> int:
                 if "invite_link" in u:
                     sets += ["invite_link = ?", "updated_at = ?"]
                     args += [u["invite_link"], now_iso]
-                for column in ("verified", "owner_kind", "owner_contact_id", "owner_fingerprint"):
+                for column in ("verified", "owner_kind", "owner_contact_id", "owner_fingerprint", "owner_account_id"):
                     if column in u:
                         sets.append(f"{column} = ?")
                         args.append(int(u[column]) if column == "verified" else u[column])
                 if not sets:
                     continue
-                cursor.execute(
-                    f"UPDATE usernames SET {', '.join(sets)} WHERE username = ?", (*args, u["username"].strip().lower())
-                )
+                where, where_args = "username = ?", [u["username"].strip().lower()]
+                if "expect_chat" in u:
+                    where += " AND claimed_by_chat_id = ? AND invite_link = ?"
+                    where_args += [str(u["expect_chat"]), u["expect_link"]]
+                cursor.execute(f"UPDATE usernames SET {', '.join(sets)} WHERE {where}", (*args, *where_args))
                 changed += max(cursor.rowcount, 0)
             conn.commit()
         finally:
@@ -429,14 +452,15 @@ def unlink_chat_username(
         conn = get_connection()
         try:
             cursor = conn.cursor()
+            key_sql, key_args = _key_scope_sql(sender_fingerprint) if require_key else ("", ())
+            if require_key and not sender_fingerprint:
+                key_sql, key_args = " AND owner_fingerprint IS NULL", ()
             cursor.execute(
-                "SELECT username, owner_fingerprint FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql,
-                (str_chat_id, *scope_args),
+                "SELECT username, owner_fingerprint FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql + key_sql,
+                (str_chat_id, *scope_args, *key_args),
             )
             row = cursor.fetchone()
             if not row:
-                return None
-            if require_key and row[1] and (not sender_fingerprint or row[1].upper() != sender_fingerprint.upper()):
                 return None
             cursor.execute("DELETE FROM usernames WHERE username = ?", (row[0],))
             conn.commit()

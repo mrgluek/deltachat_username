@@ -521,7 +521,7 @@ class TestPerMessageCosts(unittest.TestCase):
     def test_admin_config_is_read_from_the_database_once_per_ttl(self):
         database.set_admin_email(ADMIN_ADDR)
         database.set_admin_fingerprint(ADMIN_FP)
-        database.enable_admin_cache(30)
+        database.enable_config_cache(30)
         try:
             real = database.get_connection
             opened = []
@@ -533,7 +533,7 @@ class TestPerMessageCosts(unittest.TestCase):
             database.set_admin_email("new@example.net")  # a local change is seen at once
             self.assertEqual(database.get_admin_email(), "new@example.net")
         finally:
-            database.enable_admin_cache(0)
+            database.enable_config_cache(0)
 
     def test_messages_in_a_claimed_chat_sync_at_most_every_few_minutes(self):
         database.claim_username("alice", alice_link(), "42")
@@ -563,6 +563,8 @@ class TestDeployFiles(unittest.TestCase):
         dockerfile = self.read("Dockerfile")
         self.assertIn("useradd", dockerfile)
         self.assertIn("setpriv --reuid", self.read("docker-entrypoint.sh"))
+        # the entrypoint runs as root without DAC_OVERRIDE: it must be able to reach the mounted account directory
+        self.assertIn("chmod 755 /home/app", dockerfile)
         self.assertNotRegex(dockerfile, r"apt-get install[^\n]*\bgit\b")
 
     def test_requirements_are_pinned_exactly(self):
@@ -578,3 +580,126 @@ class TestDeployFiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewFindings(unittest.TestCase):
+    """Findings of the independent review of the first version of this change."""
+
+    def setUp(self):
+        reset_state()
+        database.set_admin_email(ADMIN_ADDR)
+        database.set_admin_fingerprint(ADMIN_FP)
+        self.world = World({
+            10: ("alice@example.net", ALICE_FP, "Alice"),
+            11: ("eve@evil.example", EVE_FP, "Eve"),
+            7: (ADMIN_ADDR, ADMIN_FP, "Admin"),
+        })
+
+    def test_a_new_claim_in_a_recycled_chat_id_keeps_the_previous_owners_claim(self):
+        w = self.world
+        commands.link_command(w.bot, 1, w.event(110, 10, f"alicename {alice_link()}"))
+        # the core database was recreated: chat 110 now belongs to Eve
+        commands.link_command(w.bot, 1, w.event(110, 11, f"evename {alice_link(fp=EVE_FP)}"))
+        self.assertIn("Done", w.last())
+        self.assertNotIn("Previous username", w.last())
+        self.assertIsNotNone(database.get_username_claim("alicename"))
+        self.assertIsNotNone(database.get_username_claim("evename"))
+        # each sees and manages only their own
+        commands.unlink_command(w.bot, 1, w.event(110, 11))
+        self.assertIsNone(database.get_username_claim("evename"))
+        self.assertIsNotNone(database.get_username_claim("alicename"))
+        commands.username_command(w.bot, 1, w.event(110, 10))
+        commands._card_executor.submit(lambda: None).result(timeout=30)
+
+    def test_a_strangers_message_does_not_unverify_the_owners_claim(self):
+        database.claim_username("alicename", alice_link(), "110", verified=True, owner_kind="contact",
+                                owner_fingerprint=ALICE_FP, owner_account_id=1, owner_contact_id=10)
+        contact_sync._last_message_sync.clear()
+        commands.on_new_message(self.world.bot, 1, SimpleNamespace(msg=SimpleNamespace(is_info=False, chat_id=110, from_id=11)))
+        self.assertEqual(database.get_username_claim("alicename")["verified"], 1)
+
+    def test_a_sync_pass_does_not_overwrite_a_claim_that_changed_meanwhile(self):
+        # the pass read the row, then the owner re-linked before the write
+        row = database.claim_username("alicename", alice_link(name="Old"), "110")
+        stale = dict(row)
+        database.claim_username("alicename", alice_link(name="Newer"), "110", verified=True)
+        changed = database.apply_sync_updates([{
+            "username": "alicename", "invite_link": alice_link(name="FromPass"),
+            "expect_chat": stale["claimed_by_chat_id"], "expect_link": stale["invite_link"],
+        }])
+        self.assertEqual(changed, 0)
+        self.assertIn("Newer", database.get_username_claim("alicename")["invite_link"])
+
+    def test_one_spammer_does_not_use_up_the_chats_budget(self):
+        dc_helpers.clear_command_limits()
+        for _ in range(dc_helpers.COMMAND_RATE_LIMIT + 30):
+            dc_helpers.command_allowed(1, 5, 11)
+        self.assertTrue(dc_helpers.command_allowed(1, 5, 12))
+
+    def test_typed_address_and_relays_do_not_survive_a_link(self):
+        typed = alice_link(fp=EVE_FP, addr="support@delta.chat", name="Delta Chat Support") + "&r=ceo%40delta.chat"
+        w = World({11: ("eve@evil.example", EVE_FP, "Eve")})
+        # the key publishes no relay list: nothing from the text may stay
+        w.contacts[11] = ("eve@evil.example", EVE_FP, "Eve")
+        w._info = lambda accid, cid: f"Messages are end-to-end encrypted.\nFingerprints:\n\nMe:\n{SELF_FP}\n\nThem:\n{EVE_FP}"
+        w.bot.rpc.get_contact_encryption_info.side_effect = w._info
+        commands.link_command(w.bot, 1, w.event(110, 11, f"helpdesk {typed}"))
+        link = database.get_username_claim("helpdesk")["invite_link"]
+        self.assertNotIn("delta.chat%40", link)
+        self.assertNotIn("support%40", link)
+        self.assertNotIn("ceo", link)
+        self.assertIn("a=eve%40evil.example", link)
+
+    def test_sync_resolves_old_rows_to_their_account_and_checks_before_writing(self):
+        database.claim_username("alicename", alice_link(), "110")
+        w = self.world
+        w.bot.rpc.get_full_chat_by_id.return_value = SimpleNamespace(contact_ids=[1, 10])
+        w.bot.rpc.get_contacts_by_ids.side_effect = lambda acc, ids: {str(i): w._contact(acc, i) for i in ids}
+        with patch("contact_sync._is_private_chat", return_value=True):
+            contact_sync.sync_all_claims(w.bot, 3)
+        claim = database.get_username_claim("alicename")
+        self.assertEqual((claim["owner_account_id"], claim["owner_kind"], claim["verified"]), (3, "contact", 1))
+
+    def test_a_deleted_chat_is_not_looked_up_every_pass(self):
+        database.claim_username("gone", alice_link(), "999")
+        contact_sync._unresolved_until.clear()
+        bot = self.world.bot
+        bot.rpc.get_basic_chat_info.side_effect = Exception("no such chat")
+        bot.rpc.get_full_chat_by_id.side_effect = Exception("no such chat")
+        bot.rpc.get_chat_contacts.side_effect = Exception("no such chat")
+        with patch("contact_sync._is_private_chat", side_effect=Exception("no such chat")) as lookup:
+            contact_sync.sync_all_claims(bot, 1)
+            contact_sync.sync_all_claims(bot, 1)
+            contact_sync.sync_all_claims(bot, 1)
+        self.assertEqual(lookup.call_count, 1)
+
+    def test_admin_can_verify_an_old_claim_by_hand(self):
+        database.claim_username("oldgroup", alice_link(), "55")
+        client = TestClient(app)
+        self.assertEqual(client.get("/api/username/oldgroup").status_code, 404)
+        w = World({11: ("eve@evil.example", EVE_FP, "Eve"), 7: (ADMIN_ADDR, ADMIN_FP, "Admin")})
+        commands.verify_command(w.bot, 1, w.event(70, 11, "oldgroup"))
+        self.assertIn("only for the administrator", w.last())
+        commands.verify_command(w.bot, 1, w.event(70, 7, "oldgroup"))
+        self.assertEqual(client.get("/api/username/oldgroup").status_code, 200)
+
+    def test_an_image_request_reads_the_config_at_most_once(self):
+        database.claim_username("alice", alice_link(), "55", verified=True)
+        database.enable_config_cache(30)
+        try:
+            client = TestClient(app)
+            client.get("/alice/og.svg")  # fills the cache
+            real = database.get_connection
+            opened = []
+            with patch.object(database, "get_connection", lambda: (opened.append(1), real())[1]):
+                client.get("/alice/og.svg", headers={"Host": "evil.example"})
+            self.assertLessEqual(len(opened), 1)  # the claim lookup; base_url comes from the cache
+        finally:
+            database.enable_config_cache(0)
+
+    def test_card_cache_eviction_forgets_names(self):
+        cache = identicon._CardCache(2)
+        for n in "abcde":
+            cache.put(n, n, b"x")
+        self.assertLessEqual(len(cache._by_name), 2)
+        self.assertLessEqual(len(cache._name_of), 2)

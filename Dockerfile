@@ -2,12 +2,14 @@
 # .github/dependabot.yml) proposes new digests, which are reviewed like any other change.
 FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 WORKDIR /app
-# util-linux (setpriv) is part of the base image. No git: nothing in the container uses it.
+# util-linux (setpriv) is part of the base image. No git: nothing in the container uses it. /home/app is
+# 755 so that the entrypoint, which runs as root without DAC_OVERRIDE, can reach the mounted account directory.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends fontconfig fonts-dejavu fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app \
-    && install -d -o app -g app /home/app/.config/usernamebot
+    && chmod 755 /home/app \
+    && install -d -o app -g app /home/app/.config /home/app/.config/usernamebot
 COPY requirements.txt .
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY . .

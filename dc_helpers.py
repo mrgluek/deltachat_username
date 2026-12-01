@@ -170,16 +170,16 @@ _chat_limiter = SlidingWindowLimiter(COMMAND_CHAT_RATE_LIMIT, COMMAND_RATE_WINDO
 
 def command_allowed(accid: int, chat_id: int, from_id: int) -> bool:
     """Count one command of a sender against the sender's and the chat's budget."""
-    sender_ok = _sender_limiter.hit((accid, from_id))
-    chat_ok = _chat_limiter.hit((accid, chat_id))
-    return sender_ok and chat_ok
+    if not _sender_limiter.hit((accid, from_id)):
+        return False  # a sender over their own budget must not use up the chat's budget for the others
+    return _chat_limiter.hit((accid, chat_id))
 
 
 def prune_command_limits() -> None:
     _sender_limiter.prune()
     _chat_limiter.prune()
     now = time.monotonic()
-    for chat_key in [k for k, (ts, _) in _other_bot_cache.items() if now - ts > OTHER_BOT_CACHE_SECONDS]:
+    for chat_key in [k for k, (ts, _) in list(_other_bot_cache.items()) if now - ts > OTHER_BOT_CACHE_SECONDS]:
         _other_bot_cache.pop(chat_key, None)
 
 
