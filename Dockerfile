@@ -1,11 +1,23 @@
-FROM python:3.11-slim
+# Pinned by digest so that a rebuild cannot pull a different base image; Dependabot (see
+# .github/dependabot.yml) proposes new digests, which are reviewed like any other change.
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 WORKDIR /app
-RUN apt-get update && apt-get install -y git fontconfig fonts-dejavu fonts-dejavu-core fonts-liberation fonts-noto-color-emoji && rm -rf /var/lib/apt/lists/*
+# util-linux (setpriv) is part of the base image. No git: nothing in the container uses it.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fontconfig fonts-dejavu fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app \
+    && install -d -o app -g app /home/app/.config/usernamebot
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY . .
+ENV HOME=/home/app
 ENV DC_DB_DIR=/app/data
 ENV DB_PATH=/app/data/username.db
+ENV PYTHONDONTWRITEBYTECODE=1
 VOLUME /app/data
 EXPOSE 8080
+# The entrypoint starts as root only to hand data that older (root) versions created to the app user,
+# then runs the bot as that user (see docker-entrypoint.sh)
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["python", "-u", "bot.py", "serve"]

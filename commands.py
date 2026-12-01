@@ -1,12 +1,14 @@
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from deltachat2 import events, MsgData
 from deltabot_cli import BotCli
 
 import contact_sync
 import database
+import dc_fingerprint
 import transports_view
 import identicon
 from dc_helpers import (
@@ -20,15 +22,30 @@ from formatting import (
     BASE_URL,
     format_username_card_text,
     get_invite_base_url,
+    is_reserved_username,
     rewrite_invite_link,
     to_official_invite_link,
     validate_username_format,
     validate_invite_link,
 )
+from ratelimit import SlidingWindowLimiter
 
-VERSION = "1.18.3"
+VERSION = "1.19.0"
 
 dc_cli = BotCli("usernamebot")
+
+# One key may hold this many group claims at a time: a group costs nothing to create, so without a
+# limit one account could take any number of names by making a group for each
+GROUP_CLAIMS_PER_KEY = int(os.getenv("GROUP_CLAIMS_PER_KEY", "3"))
+# Claim changes (/link) of one sender per hour, on top of the per-minute command limit
+LINK_CHANGES_PER_HOUR = int(os.getenv("LINK_CHANGES_PER_HOUR", "10"))
+_link_limiter = SlidingWindowLimiter(LINK_CHANGES_PER_HOUR, 3600)
+
+# Card images are rendered and encoded off the event thread, one at a time; a /username that finds
+# the queue full is answered with the text card instead
+CARD_QUEUE_LIMIT = int(os.getenv("CARD_QUEUE_LIMIT", "20"))
+_card_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="card")
+_card_slots = threading.BoundedSemaphore(CARD_QUEUE_LIMIT)
 
 # --- DELTA CHAT BOT EVENT HANDLERS ---
 
@@ -112,79 +129,102 @@ def donate_command(bot, accid, event):
     )
 
 
+def _key_of_contact(bot, accid: int, contact_id: int):
+    """(fingerprint, encryption info) of a contact: one RPC call. (None, "") when there is no key."""
+    try:
+        info = bot.rpc.get_contact_encryption_info(accid, contact_id)
+    except Exception as e:
+        bot.logger.debug(f"get_contact_encryption_info({contact_id}) failed: {e}")
+        return None, ""
+    self_fp = dc_fingerprint.get_self_fingerprint(bot.rpc, accid)
+    return dc_fingerprint.fingerprint_from_info(info, self_fp, contact_id), info
+
+
+def _claim_is_owned(claim: dict, accid: int, chat_id: int, sender_fp, group: bool) -> bool:
+    """Whether this chat owns the claim. The local chat id is only a number of the core's own
+    database, so the account must match, and in a 1:1 chat so must the owner's key (rows without a
+    stored key or account, from before v1.19.0, are matched on what they have)."""
+    if str(claim.get("claimed_by_chat_id")) != str(chat_id):
+        return False
+    owner_account = claim.get("owner_account_id")
+    if owner_account is not None and owner_account != accid:
+        return False
+    stored_fp = claim.get("owner_fingerprint")
+    if not group and stored_fp and (not sender_fp or stored_fp.upper() != sender_fp.upper()):
+        return False
+    return True
+
+
+def _chat_claim(bot, accid: int, msg, is_group: bool):
+    """The claim this chat owns, or None."""
+    claim = database.get_username_by_chat(msg.chat_id, account_id=accid)
+    if not claim:
+        return None
+    sender_fp = None
+    if not is_group and claim.get("owner_fingerprint"):
+        sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
+    return claim if _claim_is_owned(claim, accid, msg.chat_id, sender_fp, is_group) else None
+
+
 @dc_cli.on(events.NewMessage(command="/initadmin"))
 def initadmin_command(bot, accid, event):
     msg = event.msg
+
+    def reply(text: str):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=text))
+
     if not _is_private_chat(bot, accid, msg.chat_id):
-        _dc_send_msg_with_stats(
-            bot,
-            accid,
-            msg.chat_id,
-            MsgData(text="❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot."),
-        )
+        reply("❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot.")
         return
 
     admin_email = database.get_admin_email()
     admin_fp = database.get_admin_fingerprint()
 
     if admin_email and admin_fp:
-        _dc_send_msg_with_stats(
-            bot,
-            accid,
-            msg.chat_id,
-            MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."),
-        )
+        reply("❌ Admin is already set. Use `set_admin.py` on the server to change.")
         return
 
     contact = bot.rpc.get_contact(accid, msg.from_id)
     sender_email = (contact.address or "").strip()
+    fp = _get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
+    first_fp = fp.split(",")[0].strip().upper() if fp else None
+
+    if admin_fp:
+        # Only the fingerprint was set (set_admin.py --fingerprint): it is the proof of identity and
+        # is never replaced from here; this only adds the missing address
+        if not first_fp or first_fp != admin_fp.upper():
+            reply("❌ Admin is already set. Use `set_admin.py` on the server to change.")
+            return
+        database.set_admin_email(sender_email)
+        reply(f"✅ You are confirmed as admin!\n\nEmail: `{sender_email}`\nFingerprint: `{first_fp[-8:]}`")
+        return
 
     if admin_email:
+        # The configured address alone is not enough to become admin (it may belong to someone else by
+        # now); it only allows pinning the key, which then is the identity
         if sender_email.lower() != admin_email.lower():
-            _dc_send_msg_with_stats(
-                bot,
-                accid,
-                msg.chat_id,
-                MsgData(
-                    text=f"❌ Admin email is configured as `{admin_email}`. Only messages sent from this email address can link the admin identity."
-                ),
-            )
+            reply("❌ Only messages sent from the configured admin address can link the admin identity.")
             return
     else:
         database.set_admin_email(sender_email)
         admin_email = sender_email
 
-    fp = _get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
-    if fp:
-        first_fp = fp.split(",")[0].strip().upper()
+    if first_fp:
         database.set_admin_fingerprint(first_fp)
-        _dc_send_msg_with_stats(
-            bot,
-            accid,
-            msg.chat_id,
-            MsgData(
-                text=f"✅ You are now confirmed as admin!\n\nEmail: `{admin_email}`\nFingerprint: `{first_fp[-8:]}`"
-            ),
-        )
+        reply(f"✅ You are now confirmed as admin!\n\nEmail: `{admin_email}`\nFingerprint: `{first_fp[-8:]}`")
     else:
-        _dc_send_msg_with_stats(
-            bot,
-            accid,
-            msg.chat_id,
-            MsgData(
-                text=f"✅ Email confirmed as admin: `{admin_email}`\n⚠️ Fingerprint not available yet (will be linked after key exchange)."
-            ),
+        reply(
+            f"⚠️ Admin address set to `{admin_email}`, but your key is not available yet. "
+            "Send /initadmin again after you have exchanged an encrypted message with the bot; "
+            "admin rights are given once the key is pinned."
         )
 
 
-def _send_username_card_reply(
-    bot, accid: int, chat_id: int, username: str, claim: dict, base_url: str
-):
-    """Send visual WebP card image attachment accompanied by direct i.delta.chat invite link."""
+def _send_card_now(bot, accid: int, chat_id: int, username: str, claim: dict, base_url: str):
     invite_link = claim["invite_link"]
     linked_at = claim.get("linked_at") or ""
     updated_at = claim.get("updated_at") or ""
-    metadata = identicon.parse_invite_metadata(invite_link, linked_at, updated_at)
+    metadata = identicon.parse_invite_metadata(invite_link, linked_at, updated_at, verified=bool(claim.get("verified")))
     canonical_link = to_official_invite_link(metadata.get("canonical_link") or invite_link)
 
     caption = canonical_link
@@ -198,8 +238,36 @@ def _send_username_card_reply(
             MsgData(text=caption, file=card_file),
         )
     else:
-        card_text = format_username_card_text(username, invite_link, linked_at, base_url, updated_at)
+        card_text = format_username_card_text(
+            username, invite_link, linked_at, base_url, updated_at, verified=bool(claim.get("verified"))
+        )
         _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=card_text))
+
+
+def _send_username_card_reply(
+    bot, accid: int, chat_id: int, username: str, claim: dict, base_url: str
+):
+    """Send visual WebP card image attachment accompanied by direct i.delta.chat invite link.
+
+    Rendering and encoding the image happens on a worker thread, not on the event thread that
+    every chat waits for. Replies are queued (CARD_QUEUE_LIMIT); a full queue gets the text card."""
+    if not _card_slots.acquire(blocking=False):
+        card_text = format_username_card_text(
+            username, claim["invite_link"], claim.get("linked_at") or "", base_url, claim.get("updated_at") or "",
+            verified=bool(claim.get("verified")),
+        )
+        _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=card_text))
+        return
+
+    def job():
+        try:
+            _send_card_now(bot, accid, chat_id, username, claim, base_url)
+        except Exception as e:
+            bot.logger.error(f"Could not send the card of @{username}: {e}")
+        finally:
+            _card_slots.release()
+
+    _card_executor.submit(job)
 
 
 @dc_cli.on(events.NewMessage(command="/username"))
@@ -212,7 +280,7 @@ def username_command(bot, accid, event):
 
     # --- SCENARIO A: CHECK CURRENT CHAT'S USERNAME ---
     if not raw_payload:
-        current_claim = database.get_username_by_chat(msg.chat_id)
+        current_claim = _chat_claim(bot, accid, msg, is_group)
         if current_claim:
             uname = current_claim["username"]
             _send_username_card_reply(
@@ -245,7 +313,12 @@ def username_command(bot, accid, event):
         return
 
     # --- SCENARIO B: LOOKUP ANY USERNAME DIRECT INVITE LINK ---
-    target_username = raw_payload.lower()
+    target_username = raw_payload.split()[0].lower()
+    # Nothing the sender typed is echoed back unless it is a well-formed name
+    valid, _err = validate_username_format(target_username)
+    if not valid:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /username <name>"))
+        return
     claim = database.get_username_claim(target_username)
     if claim:
         _send_username_card_reply(
@@ -273,17 +346,15 @@ def link_command(bot, accid, event):
     is_group = is_group_chat(bot, accid, msg.chat_id)
     is_admin = _is_dc_admin(bot, accid, msg.from_id)
 
+    def reply(text: str):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=text))
+
     parts = raw_payload.split(None, 1) if raw_payload else []
 
     # --- SCENARIO A: GROUP CHAT LINKING ---
     if is_group:
         if not parts:
-            _dc_send_msg_with_stats(
-                bot,
-                accid,
-                msg.chat_id,
-                MsgData(text="Usage in group chat:\n/link <username>"),
-            )
+            reply("Usage in group chat:\n/link <username>")
             return
 
         target_username = parts[0].lower()
@@ -291,27 +362,38 @@ def link_command(bot, accid, event):
 
         valid, err_msg = validate_username_format(target_username)
         if not valid:
-            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ {err_msg}"))
+            reply(f"❌ {err_msg}")
+            return
+        if not is_admin and is_reserved_username(target_username):
+            reply(f"❌ The username `{target_username}` is reserved.")
+            return
+        if provided_link and not is_admin:
+            # The group's link is made by the bot; a member's own text would be shown as the group's
+            reply("❌ In a group, use `/link <username>` without a link: the bot uses the group's own invite link.")
             return
 
         existing_claim = database.get_username_claim(target_username)
-        if existing_claim and str(existing_claim["claimed_by_chat_id"]) != str(msg.chat_id) and not is_admin:
-            _dc_send_msg_with_stats(
-                bot,
-                accid,
-                msg.chat_id,
-                MsgData(text=f"Username `{target_username}` is already taken by another user/chat. Please choose another."),
-            )
+        if existing_claim and not is_admin and not _claim_is_owned(existing_claim, accid, msg.chat_id, None, True):
+            reply(f"Username `{target_username}` is already taken by another user/chat. Please choose another.")
             return
+
+        sender_fp = None
+        if not is_admin:
+            sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
+            if not sender_fp:
+                reply("❌ I can't see your key yet, so I can't tell who is claiming. Write to me in an encrypted chat first.")
+                return
+            held = database.count_group_claims_by_owner(sender_fp, exclude_chat_id=str(msg.chat_id))
+            if held >= GROUP_CLAIMS_PER_KEY:
+                reply(f"❌ You already hold {held} group usernames, which is the limit. Unlink one first.")
+                return
+            if not _link_limiter.hit((accid, msg.from_id)):
+                reply("⏳ Too many username changes. Please try again later.")
+                return
 
         if provided_link:
             if not validate_invite_link(provided_link):
-                _dc_send_msg_with_stats(
-                    bot,
-                    accid,
-                    msg.chat_id,
-                    MsgData(text="❌ Invalid invite link format. Must contain `/#` and required query parameters."),
-                )
+                reply("❌ Invalid invite link format. Must contain `/#` and required query parameters.")
                 return
             invite_url = rewrite_invite_link(provided_link)
         else:
@@ -319,35 +401,38 @@ def link_command(bot, accid, event):
                 invite_url = bot.rpc.get_chat_securejoin_qr_code(accid, msg.chat_id)
                 invite_url = rewrite_invite_link(invite_url)
             except Exception as e:
-                _dc_send_msg_with_stats(
-                    bot, accid, msg.chat_id, MsgData(text=f"❌ Could not generate group invite link: {e}")
-                )
+                reply(f"❌ Could not generate group invite link: {e}")
                 return
 
-        prev_claim = database.get_username_by_chat(msg.chat_id)
+        prev_claim = database.get_username_by_chat(msg.chat_id, account_id=accid)
         old_username = prev_claim["username"] if (prev_claim and prev_claim["username"] != target_username) else None
 
-        database.claim_username(target_username, invite_url, msg.chat_id)
-        identicon.clear_png_cache()
+        database.claim_username(
+            target_username,
+            invite_url,
+            msg.chat_id,
+            verified=True,  # made by the bot for this group, or set by the admin
+            owner_kind="group",
+            owner_fingerprint=sender_fp,
+            owner_account_id=accid,
+        )
+        identicon.clear_png_cache(target_username)
+        if old_username:
+            identicon.clear_png_cache(old_username)
 
         reply_text = f"Done! This group chat's invite link is now:\n{base_url}/{target_username}"
         if old_username:
             reply_text += f"\n\n(Previous username `{old_username}` was unlinked)"
 
-        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply_text))
+        reply(reply_text)
         return
 
     # --- SCENARIO B: PRIVATE CHAT (USER OR ADMIN LINKING) ---
     if len(parts) < 2:
-        _dc_send_msg_with_stats(
-            bot,
-            accid,
-            msg.chat_id,
-            MsgData(
-                text="Usage:\n"
-                "/link <username> <invite_link>\n"
-                "Example: /link myname https://i.delta.chat/#..."
-            ),
+        reply(
+            "Usage:\n"
+            "/link <username> <invite_link>\n"
+            "Example: /link myname https://i.delta.chat/#..."
         )
         return
 
@@ -355,62 +440,96 @@ def link_command(bot, accid, event):
 
     valid, err_msg = validate_username_format(target_username)
     if not valid:
-        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ {err_msg}"))
+        reply(f"❌ {err_msg}")
+        return
+    if not is_admin and is_reserved_username(target_username):
+        reply(f"❌ The username `{target_username}` is reserved.")
         return
 
     if not validate_invite_link(invite_url):
-        _dc_send_msg_with_stats(
-            bot,
-            accid,
-            msg.chat_id,
-            MsgData(
-                text="❌ Invalid invite link format. Must contain `/#` and required query parameters."
-            ),
-        )
+        reply("❌ Invalid invite link format. Must contain `/#` and required query parameters.")
         return
 
     invite_url = rewrite_invite_link(invite_url)
 
+    sender_fp, key_info = _key_of_contact(bot, accid, msg.from_id)
+
     existing_claim = database.get_username_claim(target_username)
-    if existing_claim and str(existing_claim["claimed_by_chat_id"]) != str(msg.chat_id) and not is_admin:
-        _dc_send_msg_with_stats(
-            bot,
-            accid,
-            msg.chat_id,
-            MsgData(text=f"Username `{target_username}` is already taken by another user. Please choose another."),
-        )
+    if existing_claim and not is_admin and not _claim_is_owned(existing_claim, accid, msg.chat_id, sender_fp, False):
+        reply(f"Username `{target_username}` is already taken by another user. Please choose another.")
         return
 
-    meta = identicon.parse_invite_metadata(invite_url)
+    if not is_admin:
+        # A link has to carry the sender's own key. Name, address and relays in it are then replaced
+        # with what the core knows about the sender, so a name can't be made to look like someone else's
+        if not sender_fp:
+            reply("❌ I can't see your key yet. Write to me in an encrypted chat first, then send /link again.")
+            return
+        link_fp = identicon.parse_invite_metadata(invite_url, light=True).get("fingerprint", "")
+        if link_fp.upper() != sender_fp.upper():
+            reply(
+                "❌ This link is not yours: it has to carry your own key, so that the name can be tied to you. "
+                "Copy your own invite link from your Delta Chat profile (QR code → Copy link)."
+            )
+            return
+        if not _link_limiter.hit((accid, msg.from_id)):
+            reply("⏳ Too many username changes. Please try again later.")
+            return
+        contact = bot.rpc.get_contact(accid, msg.from_id)
+        invite_url, _changed = identicon.update_invite_link_contact_info(
+            invite_url,
+            new_email=getattr(contact, "address", ""),
+            new_display_name=(
+                getattr(contact, "auth_name", "") or getattr(contact, "name", "") or getattr(contact, "display_name", "")
+            ),
+            new_relays=contact_sync.parse_relays(key_info),
+            allow_chat_links=True,
+        )
+
+    meta = identicon.parse_invite_metadata(invite_url, light=True)
     is_channel_or_group = meta.get("target_type") in ("channel", "group")
-    prev_claim = database.get_username_by_chat(msg.chat_id)
+    prev_claim = database.get_username_by_chat(msg.chat_id, account_id=accid)
+
+    owner = {
+        "verified": True,
+        "owner_kind": "contact",
+        "owner_fingerprint": sender_fp,
+        "owner_account_id": accid,
+        "owner_contact_id": msg.from_id,
+    }
 
     # For Admin: allow registering multiple custom usernames (channels, groups, aliases)
     # without destroying personal profile claims or channel claims
     if is_admin:
+        old_username = None
         if is_channel_or_group:
             claim_owner = f"admin_{target_username}"
-            old_username = None
-        elif prev_claim and prev_claim["username"] != target_username:
-            # If the current chat's claim was a channel/group, preserve it under admin_ namespace
-            prev_meta = identicon.parse_invite_metadata(prev_claim["invite_link"])
-            if prev_meta.get("target_type") in ("channel", "group"):
-                database.claim_username(
-                    prev_claim["username"],
-                    prev_claim["invite_link"],
-                    f"admin_{prev_claim['username']}",
-                )
-            claim_owner = msg.chat_id
-            old_username = None
+            owner = {"verified": True, "owner_kind": "admin", "owner_account_id": accid}
         else:
             claim_owner = msg.chat_id
-            old_username = None
+            if sender_fp is None or meta.get("fingerprint", "").upper() != sender_fp.upper():
+                # not the admin's own key: set by the admin, so the sync must not judge it
+                owner["owner_kind"] = "admin"
+            if prev_claim and prev_claim["username"] != target_username:
+                # If the current chat's claim was a channel/group, preserve it under admin_ namespace
+                prev_meta = identicon.parse_invite_metadata(prev_claim["invite_link"], light=True)
+                if prev_meta.get("target_type") in ("channel", "group"):
+                    database.claim_username(
+                        prev_claim["username"],
+                        prev_claim["invite_link"],
+                        f"admin_{prev_claim['username']}",
+                        verified=True,
+                        owner_kind="admin",
+                        owner_account_id=accid,
+                    )
     else:
         claim_owner = msg.chat_id
         old_username = prev_claim["username"] if (prev_claim and prev_claim["username"] != target_username) else None
 
-    database.claim_username(target_username, invite_url, claim_owner)
-    identicon.clear_png_cache()
+    database.claim_username(target_username, invite_url, claim_owner, **owner)
+    identicon.clear_png_cache(target_username)
+    if old_username:
+        identicon.clear_png_cache(old_username)
 
     reply_text = f"Done! The invite link for **{target_username}** is now:\n{base_url}/{target_username}"
     if meta.get("arcanechat_only"):
@@ -421,7 +540,7 @@ def link_command(bot, accid, event):
     if old_username:
         reply_text += f"\n\n(Previous username `{old_username}` was unlinked)"
 
-    _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply_text))
+    reply(reply_text)
 
 
 @dc_cli.on(events.NewMessage(command="/unlink"))
@@ -440,10 +559,10 @@ def unlink_command(bot, accid, event):
             )
             return
 
-        target_username = payload.lower()
+        target_username = payload.split()[0].lower()
         unlinked = database.unlink_username(target_username)
         if unlinked:
-            identicon.clear_png_cache()
+            identicon.clear_png_cache(target_username)
             _dc_send_msg_with_stats(
                 bot,
                 accid,
@@ -459,10 +578,17 @@ def unlink_command(bot, accid, event):
             )
         return
 
-    # Case 2: /unlink without parameters (Unlink current chat's username)
-    unbound = database.unlink_chat_username(msg.chat_id)
+    # Case 2: /unlink without parameters (Unlink current chat's username): only the chat's own
+    # claim, of this account, and in a 1:1 chat only for the key that made it
+    is_group = is_group_chat(bot, accid, msg.chat_id)
+    sender_fp = None
+    if not is_group:
+        sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
+    unbound = database.unlink_chat_username(
+        msg.chat_id, account_id=accid, sender_fingerprint=sender_fp, require_key=not is_group
+    )
     if unbound:
-        identicon.clear_png_cache()
+        identicon.clear_png_cache(unbound)
         _dc_send_msg_with_stats(
             bot,
             accid,
@@ -484,16 +610,15 @@ def on_new_message(bot, accid, event):
     if msg.is_info:
         return
 
-    # Sync the sender's address, relays and name into their link (only if it's their key)
+    # Sync the sender's address, relays and name into their link (only if it's their key); at most
+    # every few minutes per chat, since it costs RPC calls
     try:
-        claim = database.get_username_by_chat(str(msg.chat_id))
-        if claim and claim.get("invite_link") and msg.from_id:
-            contact_sync.sync_claim(bot, accid, claim, msg.from_id)
+        contact_sync.sync_message(bot, accid, msg.chat_id, msg.from_id)
     except Exception as e:
         bot.logger.debug(f"Contact sync on message failed: {e}")
 
-    # The only effect of the admin check here is saving the admin fingerprint once it becomes
-    # available after an email-only setup; skip it when there is nothing to upgrade.
+    # The only effect of the admin check here is pinning the admin key once the admin writes from the
+    # configured address; skip it when there is nothing to pin
     if database.get_admin_email() and not database.get_admin_fingerprint():
         _is_dc_admin(bot, accid, msg.from_id)
 

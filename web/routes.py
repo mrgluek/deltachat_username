@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from html import escape
@@ -7,7 +8,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, File
 
 import database
 import identicon
-from security import get_client_ip, is_rate_limited
+from security import (
+    get_client_ip,
+    is_image_rate_limited,
+    is_rate_limited,
+    not_found_budget_used,
+)
 from formatting import (
     BASE_URL,
     get_request_base_url,
@@ -245,16 +251,23 @@ def health_check():
 def api_username_lookup(username: str, request: Request):
     """Look up a username for other bots (e.g. Bouncer Bot's @mentions): the name,
     whether it is a person, group or channel, the short link and the invite link
-    on i.delta.chat (the same one /username sends), which Delta Chat apps open directly."""
+    on i.delta.chat (the same one /username sends), which Delta Chat apps open directly.
+
+    Only verified claims are answered (the link carries the claimant's own key, was made by the bot
+    for the group, or was set by the admin); an unverified one is "not_found" here, as the name,
+    address and type in it are whatever the claimant typed. The invite link holds the owner's
+    address (`a=`) and relays, as every Delta Chat invite link does."""
     if is_rate_limited(get_client_ip(request)):
         return JSONResponse({"error": "rate_limited"}, status_code=429, headers={"Retry-After": "60"})
 
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
-    if not claim or not claim.get("invite_link"):
+    if not claim or not claim.get("invite_link") or not claim.get("verified"):
+        if not_found_budget_used():
+            return JSONResponse({"error": "rate_limited"}, status_code=429, headers={"Retry-After": "60"})
         return JSONResponse({"error": "not_found"}, status_code=404)
 
-    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "")
+    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "", verified=bool(claim.get("verified")))
     base_url = (database.get_config("base_url") or BASE_URL).rstrip("/")
     return {
         "username": clean_username,
@@ -311,7 +324,7 @@ def redirect_username(username: str, request: Request):
     if claim and claim.get("invite_link"):
         target_link = rewrite_invite_link(claim["invite_link"])
         base_url = get_request_base_url(request)
-        metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "")
+        metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "", verified=bool(claim.get("verified")))
 
         title_name = metadata.get("display_name") or clean_username
         og_title = f"{title_name} (@{clean_username}) • Delta Chat"
@@ -348,6 +361,8 @@ def redirect_username(username: str, request: Request):
         updated_html = (
             f"<p>Updated {escape(metadata['updated_time'])}</p>" if metadata.get("updated_time") else ""
         )
+        if not metadata.get("verified"):
+            updated_html += "<p>Not verified: the name, address and key were not checked against each other.</p>"
         emoji_hash = escape(metadata.get("emoji_hash") or "")
         fp_l1, fp_l2 = escape(fp_l1), escape(fp_l2)
 
@@ -434,6 +449,13 @@ def redirect_username(username: str, request: Request):
 """
         return HTMLResponse(content=html, status_code=200)
 
+    if not_found_budget_used():
+        return HTMLResponse(
+            content="""<!DOCTYPE html><html><head><title>429 Too Many Requests</title></head><body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;padding:50px;"><h1>429 - Too Many Requests</h1><p>Please wait a minute before trying again.</p></body></html>""",
+            status_code=429,
+            headers={"Retry-After": "60"},
+        )
+
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -467,43 +489,59 @@ def redirect_username(username: str, request: Request):
     return HTMLResponse(content=html, status_code=404)
 
 
+def _image_gate_after_limit(claim):
+    """404 for an unknown name (counted against the global 404 budget, then 429), else None."""
+    if not claim or not claim.get("invite_link"):
+        if not_found_budget_used():
+            return Response(status_code=429, headers={"Retry-After": "60"})
+        return Response(status_code=404)
+    return None
+
+
+def _cacheable_image(request: Request, body: bytes, media_type: str):
+    """The image with an ETag: a crawler or browser that has it gets 304 and no body."""
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    headers = {"Cache-Control": "public, max-age=86400, stale-while-revalidate=3600", "ETag": etag}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type=media_type, headers=headers)
+
+
 @app.get("/{username}/og.png")
 def get_username_og_png(username: str, request: Request):
+    if is_image_rate_limited(get_client_ip(request)):
+        return Response(status_code=429, headers={"Retry-After": "60"})
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
-    if not claim or not claim.get("invite_link"):
-        return Response(status_code=404)
+    gate = _image_gate_after_limit(claim)
+    if gate is not None:
+        return gate
 
     base_url = get_request_base_url(request)
-    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "")
+    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "", verified=bool(claim.get("verified")))
     png_bytes = identicon.generate_og_png_bytes(clean_username, metadata, base_url=base_url)
     if not png_bytes:
         return Response(status_code=500)
 
-    return Response(
-        content=png_bytes,
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=86400, stale-while-revalidate=3600"},
-    )
+    return _cacheable_image(request, png_bytes, "image/png")
 
 
 @app.get("/{username}/og.svg")
 @app.get("/{username}/avatar.svg")
 def get_username_avatar_svg(username: str, request: Request):
+    if is_image_rate_limited(get_client_ip(request)):
+        return Response(status_code=429, headers={"Retry-After": "60"})
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
-    if not claim or not claim.get("invite_link"):
-        return Response(status_code=404)
+    gate = _image_gate_after_limit(claim)
+    if gate is not None:
+        return gate
 
     base_url = get_request_base_url(request)
-    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "")
+    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "", verified=bool(claim.get("verified")))
     svg_text = identicon.generate_svg_card(clean_username, metadata, base_url=base_url)
 
-    return Response(
-        content=svg_text,
-        media_type="image/svg+xml",
-        headers={"Cache-Control": "public, max-age=86400, stale-while-revalidate=3600"},
-    )
+    return _cacheable_image(request, svg_text.encode("utf-8"), "image/svg+xml")
 
 
 @app.get("/{username}/card", response_class=HTMLResponse)
@@ -518,18 +556,21 @@ def get_username_card_page(username: str, request: Request):
 
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
-    if not claim or not claim.get("invite_link"):
-        return Response(status_code=404)
+    gate = _image_gate_after_limit(claim)
+    if gate is not None:
+        return gate
 
     base_url = get_request_base_url(request)
     target_link = rewrite_invite_link(claim["invite_link"])
-    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "")
+    metadata = identicon.parse_invite_metadata(claim["invite_link"], claim.get("linked_at") or "", claim.get("updated_at") or "", verified=bool(claim.get("verified")))
     qr_img = generate_qr_data_uri(target_link)
 
     updated_badge = (
         f'<span class="badge">Updated: {escape(metadata["updated_time"])}</span>'
         if metadata.get("updated_time") else ""
     )
+    if not metadata.get("verified"):
+        updated_badge += '<span class="badge">Not verified</span>'
     title_name = escape(metadata.get("display_name") or clean_username)
     line1, line2 = (escape(v) for v in metadata.get("formatted_fp", ("", "")))
     username_html = escape(clean_username)

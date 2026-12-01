@@ -1,0 +1,3 @@
+# Test-only: fastapi's TestClient needs httpx. The container image does not install it.
+-r requirements.in
+httpx>=0.24.0,<1.0.0

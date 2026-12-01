@@ -186,7 +186,7 @@ class TestUsernameBot(unittest.TestCase):
         self.assertEqual(res.json(), {"error": "not_found"})
 
         link = "https://i.delta.chat/#DFF2CAB1FEB7182F997C0A01466AA64DE33D8A39&v=3&i=1&s=2&a=gluek%40chatmail.uk&n=Gluek"
-        database.claim_username("gluek", link, "chat_100")
+        database.claim_username("gluek", link, "chat_100", verified=True)
         res = self.client.get("/api/username/GLUEK")
         self.assertEqual(res.status_code, 200)
         data = res.json()
@@ -197,7 +197,7 @@ class TestUsernameBot(unittest.TestCase):
         self.assertEqual(data["invite_link"], link)
 
         # A mirror domain is turned into i.delta.chat, which the apps open directly
-        database.claim_username("mirror", "https://i.gluek.info/#ABC12345&v=3&i=1&s=2&a=m%40x.org&n=Mirror", "chat_101")
+        database.claim_username("mirror", "https://i.gluek.info/#ABC12345&v=3&i=1&s=2&a=m%40x.org&n=Mirror", "chat_101", verified=True)
         res = self.client.get("/api/username/mirror")
         self.assertTrue(res.json()["invite_link"].startswith("https://i.delta.chat/#ABC12345"))
 
@@ -205,7 +205,7 @@ class TestUsernameBot(unittest.TestCase):
         clear_rate_limits()
         link = ARCANE_LINK
         self.assertTrue(validate_invite_link(link))
-        database.claim_username("ac-community", link, "admin_ac-community")
+        database.claim_username("ac-community", link, "admin_ac-community", verified=True)
 
         data = self.client.get("/api/username/ac-community").json()
         self.assertEqual(data["type"], "group")
@@ -213,7 +213,7 @@ class TestUsernameBot(unittest.TestCase):
         self.assertEqual(data["display_name"], "ArcaneChat Community")
 
         # Normal links report arcanechat_only False
-        database.claim_username("plain", "https://i.delta.chat/#ABC12345&v=3&i=1&s=2&a=m%40x.org&n=Plain", "chat_5")
+        database.claim_username("plain", "https://i.delta.chat/#ABC12345&v=3&i=1&s=2&a=m%40x.org&n=Plain", "chat_5", verified=True)
         self.assertFalse(self.client.get("/api/username/plain").json()["arcanechat_only"])
 
         # No auto-redirect, visible notice and ArcaneChat button
@@ -395,6 +395,7 @@ class TestUsernameBot(unittest.TestCase):
 
         with patch.object(commands, "_dc_send_msg_with_stats") as mock_send:
             commands.username_command(mock_bot, 1, mock_event)
+            commands._card_executor.submit(lambda: None).result(timeout=30)  # the card is sent from a worker thread
             self.assertTrue(mock_send.called)
             args, kwargs = mock_send.call_args
             msg_data = args[3]

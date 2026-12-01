@@ -38,6 +38,7 @@ from dc_helpers import (
     _is_dc_admin,
     _get_contact_fingerprint,
     _dc_send_msg_with_stats,
+    prune_command_limits,
 )
 
 try:
@@ -76,8 +77,9 @@ def run_fastapi(host: str = "0.0.0.0", port: int = 8080):
         host=host,
         port=port,
         log_level="info",
-        proxy_headers=True,
-        forwarded_allow_ips="*",
+        # Forwarding headers are read by security.get_client_ip() and formatting.get_request_base_url(),
+        # and only from trusted peers (TRUSTED_PROXIES); uvicorn must not rewrite the peer from them
+        proxy_headers=False,
     )
 
 
@@ -119,6 +121,7 @@ def on_init(bot, args):
 
 @dc_cli.on_start
 def on_start(bot, _args):
+    database.enable_admin_cache()
     setup_custom_command_parser(bot, ["user", "usernamebot"])
     bot.logger.info(f"🚀 Delta Chat Username Bot v{VERSION} is now fully running. Waiting for events...")
 
@@ -129,6 +132,7 @@ def on_start(bot, _args):
                 database.flush_transport_stats()
                 database.cleanup_old_records()
                 prune_rate_limits()
+                prune_command_limits()
             except Exception as e:
                 bot.logger.error(f"Error in background cleanup worker: {e}")
 

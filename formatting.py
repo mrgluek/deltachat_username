@@ -2,7 +2,7 @@ import base64
 import io
 import os
 import re
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import Request
 
@@ -17,13 +17,31 @@ import identicon
 BASE_URL = os.getenv("BASE_URL", "https://deltachat.id").rstrip("/")
 
 
+def _allowed_hosts() -> set:
+    """Hosts the pages may print as their own address: the configured base URL's and ALLOWED_HOSTS."""
+    hosts = {h.strip().lower() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()}
+    for url in (BASE_URL, database.get_config("base_url") or ""):
+        host = urlsplit(url).netloc.lower()
+        if host:
+            hosts.add(host)
+    return hosts
+
+
 def get_request_base_url(request: Request) -> str:
-    """Extract public base URL dynamically from incoming request headers or fallback to configured BASE_URL."""
-    forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme or "https")
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-    if host:
-        return f"{forwarded_proto}://{host}".rstrip("/")
-    return database.get_config("base_url") or BASE_URL
+    """The public base URL printed on pages and cards.
+
+    It is the configured base URL, unless the request came in on another host that is listed in
+    ALLOWED_HOSTS (a second domain for the same bot). The Host and X-Forwarded-Host headers are
+    chosen by the client, so any other value would let one request decide what every visitor
+    sees in the page and in cached cards."""
+    configured = (database.get_config("base_url") or BASE_URL).rstrip("/")
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+    if not host or host not in _allowed_hosts():
+        return configured
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    if scheme not in ("http", "https"):
+        scheme = "https"
+    return f"{scheme}://{host}".rstrip("/")
 
 ARCANECHAT_ONLY_NOTE = (
     "⚠️ **ArcaneChat only:** this admin group opens only in ArcaneChat (https://arcanechat.me), "
@@ -32,7 +50,8 @@ ARCANECHAT_ONLY_NOTE = (
 
 
 def format_username_card_text(
-    username: str, invite_link: str, linked_at_iso: str, base_url: str, updated_at_iso: str = ""
+    username: str, invite_link: str, linked_at_iso: str, base_url: str, updated_at_iso: str = "",
+    verified: "bool | None" = None,
 ) -> str:
     """Generate rich verification card text with identicon, emoji badge, and formatted fingerprint."""
     metadata = identicon.parse_invite_metadata(invite_link, linked_at_iso, updated_at_iso)
@@ -43,6 +62,8 @@ def format_username_card_text(
         canonical_link = raw_link
 
     lines = [f"🔗 **Username @{username}**"]
+    if verified is False:
+        lines.append("⚠️ **Not verified:** the name and address in this link were not checked against its key.")
 
     if metadata.get("relative_time"):
         lines.append(f"📅 **Linked:** {metadata['relative_time']}")
@@ -133,6 +154,25 @@ def to_openpgp4fpr_link(link: str) -> str:
     fragment = link[link.find("/#") + 2 :]
     fingerprint, _, params = fragment.partition("&")
     return f"openpgp4fpr:{fingerprint}#{params}" if params else f"openpgp4fpr:{fingerprint}"
+
+
+# Names nobody but the admin may claim: they read like the bot's, the service's or an
+# authority's own name, or collide with a route of the web service. Extend with RESERVED_USERNAMES.
+RESERVED_USERNAMES = frozenset(
+    {
+        "admin", "administrator", "root", "support", "help", "official", "deltachat", "delta", "delta-chat",
+        "deltachat-id", "deltachatid", "api", "health", "favicon", "static", "www", "bot", "bots", "username",
+        "usernamebot", "system", "security", "abuse", "postmaster", "webmaster", "hostmaster", "mod",
+        "moderator", "staff", "team", "info", "contact", "about", "status", "donate", "invite", "card",
+        "og", "avatar", "bouncer", "bouncerbot", "chatmail", "arcanechat",
+    }
+)
+
+
+def is_reserved_username(username: str) -> bool:
+    name = username.strip().lower()
+    extra = {n.strip().lower() for n in os.getenv("RESERVED_USERNAMES", "").split(",") if n.strip()}
+    return name in RESERVED_USERNAMES or name in extra
 
 
 def validate_username_format(username: str) -> tuple[bool, str]:

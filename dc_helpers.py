@@ -1,12 +1,14 @@
 import json
 import os
 import re
+import time
 from typing import Optional
 
 from deltachat2 import MsgData
 
 import database
 import dc_fingerprint
+from ratelimit import SlidingWindowLimiter
 
 # Attachments over 64 KB are not downloaded automatically: the bot only reads commands
 DOWNLOAD_LIMIT = 65536
@@ -155,8 +157,81 @@ def is_group_chat(bot, accid: int, chat_id: int) -> bool:
     return False
 
 
+# --- LIMITS ON COMMANDS ---
+# Every command can make the bot send a message (a /username reply carries an image) to everyone in the
+# chat, and each handler costs database and RPC work on the single event thread. A sender over its
+# budget is not answered at all: no reply is sent, so the limit cannot be used to make the bot talk.
+COMMAND_RATE_LIMIT = int(os.getenv("COMMAND_RATE_LIMIT", "8"))  # per sender
+COMMAND_CHAT_RATE_LIMIT = int(os.getenv("COMMAND_CHAT_RATE_LIMIT", "20"))  # per chat, all senders together
+COMMAND_RATE_WINDOW = int(os.getenv("COMMAND_RATE_WINDOW", "60"))  # seconds
+_sender_limiter = SlidingWindowLimiter(COMMAND_RATE_LIMIT, COMMAND_RATE_WINDOW)
+_chat_limiter = SlidingWindowLimiter(COMMAND_CHAT_RATE_LIMIT, COMMAND_RATE_WINDOW)
+
+
+def command_allowed(accid: int, chat_id: int, from_id: int) -> bool:
+    """Count one command of a sender against the sender's and the chat's budget."""
+    sender_ok = _sender_limiter.hit((accid, from_id))
+    chat_ok = _chat_limiter.hit((accid, chat_id))
+    return sender_ok and chat_ok
+
+
+def prune_command_limits() -> None:
+    _sender_limiter.prune()
+    _chat_limiter.prune()
+    now = time.monotonic()
+    for chat_key in [k for k, (ts, _) in _other_bot_cache.items() if now - ts > OTHER_BOT_CACHE_SECONDS]:
+        _other_bot_cache.pop(chat_key, None)
+
+
+def clear_command_limits() -> None:
+    _sender_limiter.clear()
+    _chat_limiter.clear()
+    _other_bot_cache.clear()
+
+
+# "Does this group have another bot": a group of 500 members needs up to 500 get_contact calls to
+# tell, so the answer is kept per chat for an hour
+OTHER_BOT_CACHE_SECONDS = 3600
+_other_bot_cache: dict = {}
+
+
+def _group_has_other_bot(bot, accid: int, chat_id: int) -> bool:
+    key = (accid, chat_id)
+    hit = _other_bot_cache.get(key)
+    if hit and time.monotonic() - hit[0] < OTHER_BOT_CACHE_SECONDS:
+        return hit[1]
+    result = False
+    try:
+        contacts = bot.rpc.get_chat_contacts(accid, chat_id)
+        bot_count = 0
+        for contact_id in contacts:
+            if contact_id == 1:
+                bot_count += 1
+                continue
+            c = bot.rpc.get_contact(accid, contact_id)
+            if getattr(c, "is_bot", False):
+                bot_count += 1
+                if bot_count > 1:
+                    break
+        result = bot_count > 1
+    except Exception:
+        pass  # kept as "no other bot" for the hour too, so a failing scan is not repeated per message
+    if len(_other_bot_cache) > 5000:
+        _other_bot_cache.clear()
+    _other_bot_cache[key] = (time.monotonic(), result)
+    return result
+
+
 def setup_custom_command_parser(bot, allowed_prefixes):
-    original_parse_command = bot._parse_command
+    parse_command_unlimited = bot._parse_command
+
+    def original_parse_command(accid: int, event) -> None:
+        parse_command_unlimited(accid, event)
+        # Throttle here, in front of every command handler
+        if getattr(event, "command", "") and not command_allowed(accid, event.msg.chat_id, event.msg.from_id):
+            bot.logger.debug(f"Command {event.command} from contact {event.msg.from_id} dropped: rate limit")
+            event.command = ""
+            event.payload = ""
 
     def custom_parse_command(accid: int, event) -> None:
         text = event.msg.text
@@ -211,25 +286,11 @@ def setup_custom_command_parser(bot, allowed_prefixes):
                     is_group = getattr(chat, "chat_type", "Single") != "Single"
                 except Exception:
                     is_group = False
-                
-                if is_group:
-                    try:
-                        contacts = bot.rpc.get_chat_contacts(accid, event.msg.chat_id)
-                        bot_count = 0
-                        for contact_id in contacts:
-                            if contact_id == 1:
-                                bot_count += 1
-                                continue
-                            c = bot.rpc.get_contact(accid, contact_id)
-                            if getattr(c, "is_bot", False):
-                                bot_count += 1
-                                if bot_count > 1:
-                                    break
-                        if bot_count > 1:
-                            event.command = ""
-                            event.payload = ""
-                    except Exception:
-                        pass
+
+                # The member scan is made at most once an hour per chat, whoever asks
+                if is_group and _group_has_other_bot(bot, accid, event.msg.chat_id):
+                    event.command = ""
+                    event.payload = ""
 
     bot._parse_command = custom_parse_command
 
@@ -240,7 +301,13 @@ def _is_private_chat(bot, accid: int, chat_id: int) -> bool:
 
 
 def _is_dc_admin(bot, accid: int, from_id: int) -> bool:
-    """Check whether a contact is an authorized administrator."""
+    """Check whether a contact is an authorized administrator.
+
+    Once a fingerprint is pinned, it alone decides: the contact's key must be exactly that key, and
+    an address match counts for nothing (anyone can register an address that the owner has given up).
+    Without a pinned fingerprint, a contact that writes from the admin address and has a key is the
+    admin, and that key is pinned right away, so the address is trusted only until the first
+    encrypted message."""
     admin_email = database.get_admin_email()
     admin_fp = database.get_admin_fingerprint()
 
@@ -248,26 +315,20 @@ def _is_dc_admin(bot, accid: int, from_id: int) -> bool:
         return False
 
     try:
+        if admin_fp:
+            fp = _get_contact_fingerprint(bot, accid, from_id)
+            return bool(fp) and fp.strip().upper() == admin_fp.upper()
+
         contact = bot.rpc.get_contact(accid, from_id)
-        if admin_email and contact.address and contact.address.lower() == admin_email.lower():
-            # Auto-upgrade: if fingerprint became available after initial email setup, save it now!
-            if not admin_fp:
-                fp = _get_contact_fingerprint(bot, accid, from_id, contact=contact)
-                if fp:
-                    first_fp = fp.split(",")[0].strip().upper()
-                    database.set_admin_fingerprint(first_fp)
-            return True
+        if not (contact.address and contact.address.strip().lower() == admin_email.lower()):
+            return False
+        fp = _get_contact_fingerprint(bot, accid, from_id, contact=contact)
+        if not fp:
+            return False
+        database.set_admin_fingerprint(fp.strip().upper())
+        return True
     except Exception:
-        pass
-
-    try:
-        fp = _get_contact_fingerprint(bot, accid, from_id)
-        if admin_fp and fp and admin_fp.upper() in [f.upper() for f in fp.split(",")]:
-            return True
-    except Exception:
-        pass
-
-    return False
+        return False
 
 
 def _get_contact_fingerprint(bot, accid: int, contact_id: int, contact=None) -> Optional[str]:

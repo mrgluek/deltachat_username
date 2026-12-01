@@ -1,26 +1,73 @@
+import ipaddress
 import os
-import threading
-import time
 
 from fastapi import Request
 
-# --- IN-MEMORY RATE LIMITER FOR GET /{username} ---
+from ratelimit import SlidingWindowLimiter
+
+# --- IN-MEMORY RATE LIMITERS FOR THE WEB ROUTES ---
 RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "10"))
 RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))  # seconds
+# og.png / og.svg / avatar.svg: a client's own budget, higher than the pages' because one page view
+# makes crawlers and browsers fetch the card too, but a cache miss costs a real render
+IMAGE_RATE_LIMIT_REQUESTS = int(os.getenv("IMAGE_RATE_LIMIT_REQUESTS", "60"))
+# Unknown names answered with 404 across all clients per window: a dictionary run over names
+# (to find usernames and the addresses in their invite links) gets 429 once this is used up
+NOT_FOUND_GLOBAL_LIMIT = int(os.getenv("NOT_FOUND_GLOBAL_LIMIT", "300"))
 
-_ip_request_history = {}
-_rate_limit_lock = threading.Lock()
+# Peers whose X-Forwarded-For / X-Real-IP / X-Forwarded-Host we believe. Behind the compose
+# setup the reverse proxy reaches the container from the Docker bridge gateway (a private
+# address), so private ranges are trusted by default; anything arriving straight from a public
+# address is judged by its own address. Narrow it to the gateway with TRUSTED_PROXIES.
+DEFAULT_TRUSTED_PROXIES = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+
+
+def parse_networks(spec: str):
+    networks = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+_trusted_networks = parse_networks(os.getenv("TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES))
+
+_ip_limiter = SlidingWindowLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
+_image_limiter = SlidingWindowLimiter(IMAGE_RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
+_not_found_limiter = SlidingWindowLimiter(NOT_FOUND_GLOBAL_LIMIT, RATE_LIMIT_WINDOW, max_keys=4)
+# kept for tests and callers that look at the page limiter's table
+_ip_request_history = _ip_limiter._hits
+
+
+def is_trusted_proxy(peer: str) -> bool:
+    try:
+        addr = ipaddress.ip_address((peer or "").strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in _trusted_networks if net.version == addr.version)
+
+
+def get_peer_ip(request: Request) -> str:
+    return request.client.host if request.client and request.client.host else ""
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP address, trusting only the hop our own reverse proxy appended.
+    """Extract the client IP address, trusting forwarding headers only from our own reverse proxy.
 
-    We deploy behind a single reverse proxy (Caddy) bound to 127.0.0.1, so uvicorn only
-    ever sees connections from it. Caddy appends the real peer address as the last entry
-    of X-Forwarded-For rather than overwriting it, so the first entry is whatever the
-    client itself sent and can be spoofed to defeat the rate limiter below - the last
-    entry is the one hop we can actually trust.
+    We deploy behind a single reverse proxy (Caddy). It appends the real peer address as the last
+    entry of X-Forwarded-For rather than overwriting it, so the first entry is whatever the client
+    itself sent and can be spoofed to defeat the rate limiter below: the last entry is the one hop
+    we can trust. The headers are only read when the TCP peer is a trusted proxy (see
+    TRUSTED_PROXIES); from any other peer a client could pick its own rate-limit bucket.
     """
+    peer = get_peer_ip(request)
+    if peer and not is_trusted_proxy(peer):
+        return peer
     forwarded_for = request.headers.get("X-Forwarded-For")
     if forwarded_for:
         parts = [p.strip() for p in forwarded_for.split(",") if p.strip()]
@@ -29,43 +76,50 @@ def get_client_ip(request: Request) -> str:
     real_ip = request.headers.get("X-Real-IP")
     if real_ip:
         return real_ip.strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "127.0.0.1"
+    return peer or "127.0.0.1"
+
+
+def rate_limit_key(client_ip: str) -> str:
+    """The bucket of a client: its address, or for IPv6 the /64 it belongs to (a single
+    subscriber holds a whole /64, so per-address buckets would give it an unlimited budget)."""
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return client_ip
+    if addr.version == 6:
+        if addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return str(addr)
 
 
 def is_rate_limited(client_ip: str) -> bool:
-    """Sliding-window IP rate limiter checking against RATE_LIMIT_REQUESTS within RATE_LIMIT_WINDOW."""
-    now = time.time()
-    cutoff = now - RATE_LIMIT_WINDOW
-    with _rate_limit_lock:
-        timestamps = _ip_request_history.get(client_ip, [])
-        valid_timestamps = [t for t in timestamps if t > cutoff]
+    """Sliding-window limiter checking against RATE_LIMIT_REQUESTS within RATE_LIMIT_WINDOW."""
+    return not _ip_limiter.hit(rate_limit_key(client_ip))
 
-        if len(valid_timestamps) >= RATE_LIMIT_REQUESTS:
-            _ip_request_history[client_ip] = valid_timestamps
-            return True
 
-        valid_timestamps.append(now)
-        _ip_request_history[client_ip] = valid_timestamps
-        return False
+def is_image_rate_limited(client_ip: str) -> bool:
+    return not _image_limiter.hit(rate_limit_key(client_ip))
+
+
+def not_found_budget_used() -> bool:
+    """Call when about to answer 404 for an unknown name: True means the global 404 budget of this
+    window is used up and the caller should answer 429 instead."""
+    return not _not_found_limiter.hit("404")
 
 
 def clear_rate_limits():
     """Clear in-memory rate limit records (useful for testing)."""
-    with _rate_limit_lock:
-        _ip_request_history.clear()
+    _ip_limiter.clear()
+    _image_limiter.clear()
+    _not_found_limiter.clear()
 
 
 def prune_rate_limits():
-    """Drop IP entries that have aged out of the rate-limit window entirely.
+    """Drop entries that have aged out of the rate-limit window entirely.
 
-    is_rate_limited() only trims an IP's own timestamp list when that IP makes a new
-    request, so an IP that stops coming back stays in _ip_request_history forever.
-    Call this periodically from a background worker to bound memory over long uptime.
-    """
-    cutoff = time.time() - RATE_LIMIT_WINDOW
-    with _rate_limit_lock:
-        stale_ips = [ip for ip, timestamps in _ip_request_history.items() if not timestamps or max(timestamps) <= cutoff]
-        for ip in stale_ips:
-            del _ip_request_history[ip]
+    The limiters only trim a key's own timestamp list when that key makes a new request, so a
+    client that stops coming back stays in the table. Call this periodically from a background
+    worker to bound memory over long uptime."""
+    _ip_limiter.prune()
+    _image_limiter.prune()
