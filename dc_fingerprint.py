@@ -125,6 +125,21 @@ def parse_key_fingerprints(info) -> list[str]:
     return fps
 
 
+def fingerprint_from_info(info, self_fp: str | None, contact_id=None) -> str | None:
+    """The contact's key fingerprint from an already fetched encryption info text.
+
+    Same rules as get_contact_fingerprint(): None when there is no key, or when our own key (`self_fp`)
+    is not among the blocks and so the contact's cannot be told apart."""
+    fps = parse_key_fingerprints(info)
+    if not fps:
+        return None  # no key: "No encryption."
+    others = [fp for fp in fps if fp != self_fp]
+    if self_fp not in fps or len(others) != 1:
+        logger.warning(f"Cannot tell contact {contact_id}'s key from ours: {len(fps)} keys listed, own key {'found' if self_fp in fps else 'missing'}")
+        return None
+    return others[0]
+
+
 def get_contact_fingerprint(rpc, accid: int, contact_id: int, self_fp: str | None = None) -> str | None:
     """The contact's key fingerprint, or None if it has no key or its block cannot be told apart.
 
@@ -136,13 +151,8 @@ def get_contact_fingerprint(rpc, accid: int, contact_id: int, self_fp: str | Non
     except Exception as e:
         logger.debug(f"get_contact_encryption_info({contact_id}) failed: {e}")
         return None
-    fps = parse_key_fingerprints(info)
-    if not fps:
-        return None  # no key: "No encryption."
+    if not parse_key_fingerprints(info):
+        return None
     if self_fp is None:
         self_fp = get_self_fingerprint(rpc, accid)
-    others = [fp for fp in fps if fp != self_fp]
-    if self_fp not in fps or len(others) != 1:
-        logger.warning(f"Cannot tell contact {contact_id}'s key from ours: {len(fps)} keys listed, own key {'found' if self_fp in fps else 'missing'}")
-        return None
-    return others[0]
+    return fingerprint_from_info(info, self_fp, contact_id)

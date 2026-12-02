@@ -30,6 +30,31 @@ fail() {
 trap 'hc_ping /fail' ERR
 hc_ping /start
 
+# --- TAG SIGNATURES ---
+# Whoever can push a tag to GitHub or to the Forgejo mirror decides what runs on the server. With
+# VERIFY_TAGS=1 in .env.local, a release is only deployed when its tag is signed and the signature
+# verifies (git verify-tag). SSH-signed tags: also set ALLOWED_SIGNERS to an allowed_signers file that
+# lives outside this repository (ssh-keygen(1), "ALLOWED SIGNERS"); GPG-signed tags use the keyring.
+# Off by default so that an existing setup keeps deploying until signing is set up.
+verify_target() {
+    if [ "$VERIFY_TAGS" != "1" ]; then
+        echo "⚠️ The tag signature is not verified (VERIFY_TAGS=1 in .env.local turns it on)."
+        return 0
+    fi
+    case "$TARGET" in
+        refs/tags/*) ;;
+        *) fail "VERIFY_TAGS=1 deploys signed release tags only, not $WHAT." ;;
+    esac
+    local tag="${TARGET#refs/tags/}"
+    if [ -n "$ALLOWED_SIGNERS" ]; then
+        git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" verify-tag "$tag" \
+            || fail "The signature of $tag does not verify (ALLOWED_SIGNERS=$ALLOWED_SIGNERS). Not deploying."
+    else
+        git verify-tag "$tag" || fail "The signature of $tag does not verify. Not deploying."
+    fi
+    echo "✅ Signature of $tag verified."
+}
+
 # --- BACKUP REMOTE ---
 BACKUP_REMOTE_URL="https://git.gluek.info/gluek/deltachat_username"
 
@@ -83,6 +108,7 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     if [ "$FORCE" = true ]; then
         echo "🔄 Force update requested."
     else
+        verify_target
         echo "🆕 Deploying $WHAT..."
         git reset --hard "$REMOTE"
     fi

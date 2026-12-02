@@ -11,7 +11,7 @@ services:
         max-file: "3"
     volumes:
       - ./data:/app/data
-      - ./data/usernamebot:/root/.config/usernamebot
+      - ./data/usernamebot:/home/app/.config/usernamebot
     ports:
       - "127.0.0.1:8080:8080"
     environment:
@@ -23,8 +23,39 @@ services:
       - DISPLAY_NAME
       - STATUS_TEXT
       - AVATAR_PATH
+      # Set in .env (see .env.example); unset means the default in the code
+      - ALLOWED_HOSTS
+      - TRUSTED_PROXIES
+      - RATE_LIMIT_REQUESTS
+      - RATE_LIMIT_WINDOW
+      - IMAGE_RATE_LIMIT_REQUESTS
+      - NOT_FOUND_GLOBAL_LIMIT
+      - COMMAND_RATE_LIMIT
+      - COMMAND_CHAT_RATE_LIMIT
+      - COMMAND_RATE_WINDOW
+      - LINK_CHANGES_PER_HOUR
+      - GROUP_CLAIMS_PER_KEY
+      - CARD_QUEUE_LIMIT
+      - RENDER_CONCURRENCY
+      - RESERVED_USERNAMES
+      - CONFIG_CACHE_TTL
+    # Hardening: the web server and image code share a process with the account keys
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      # only for docker-entrypoint.sh: hand old root-owned data to the app user and drop to it; the bot
+      # process itself keeps no capability
+      - CHOWN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
     deploy:
       resources:
         limits:
           cpus: '2'
           memory: 2G
+          pids: 512

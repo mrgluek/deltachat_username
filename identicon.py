@@ -13,6 +13,8 @@ import io
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Tuple, Optional
 from urllib.parse import parse_qs, unquote, quote_plus
@@ -61,9 +63,92 @@ EMOJI_PALETTE = [
 # Ensure exact length of 256 for 1-byte indexing
 assert len(EMOJI_PALETTE) == 256, f"EMOJI_PALETTE must contain exactly 256 items, got {len(EMOJI_PALETTE)}"
 
-# In-memory LRU/dict cache for generated PNG images: key -> bytes
-_PNG_CACHE: Dict[str, bytes] = {}
+class _CardCache:
+    """Thread-safe LRU of rendered cards, with an index by username so that one name's entries
+    can be dropped without throwing away everyone else's."""
+
+    def __init__(self, max_items: int):
+        self.max_items = max_items
+        self._items: "OrderedDict[str, Any]" = OrderedDict()
+        self._by_name: Dict[str, set] = {}
+        self._name_of: Dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: str):
+        with self._lock:
+            value = self._items.get(key)
+            if value is not None:
+                self._items.move_to_end(key)
+            return value
+
+    def put(self, key: str, username: str, value) -> None:
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            self._by_name.setdefault(username, set()).add(key)
+            self._name_of[key] = username
+            while len(self._items) > self.max_items:
+                old_key, _ = self._items.popitem(last=False)
+                owner = self._name_of.pop(old_key, None)
+                keys = self._by_name.get(owner)
+                if keys is not None:
+                    keys.discard(old_key)
+                    if not keys:
+                        del self._by_name[owner]
+
+    def drop(self, username: Optional[str] = None) -> None:
+        with self._lock:
+            if username is None:
+                self._items.clear()
+                self._by_name.clear()
+                self._name_of.clear()
+                return
+            for key in self._by_name.pop(username.strip().lower(), ()):
+                self._items.pop(key, None)
+                self._name_of.pop(key, None)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __contains__(self, key) -> bool:
+        return key in self._items
+
+
+# Rendered PNG cards and WebP cards (for chat replies), key -> bytes / file path
 _PNG_CACHE_MAX_ITEMS = 500
+_PNG_CACHE = _CardCache(_PNG_CACHE_MAX_ITEMS)
+_WEBP_CACHE = _CardCache(_PNG_CACHE_MAX_ITEMS)
+_WEBP_PATHS = _CardCache(_PNG_CACHE_MAX_ITEMS)
+
+# A cache miss costs a render (resvg: tens of ms of CPU, font files read on each call). At most this
+# many run at once, so a burst of different names queues instead of taking every CPU of the container
+_RENDER_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("RENDER_CONCURRENCY", "2"))))
+
+# Common Linux and macOS font directories, looked up once
+_FONT_DIRS = [
+    d
+    for d in (
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/usr/share/fonts/truetype",
+        "/System/Library/Fonts",
+        "/Library/Fonts",
+    )
+    if os.path.exists(d)
+]
+
+
+def card_cache_key(username: str, metadata: Dict[str, Any], base_url: str) -> str:
+    """Everything the card shows is in the key: name, base URL, key, address, display name, type,
+    claim age and whether it is verified. A changed link gives a new key by itself; clear_png_cache(name)
+    only frees the memory of the old ones."""
+    parts = (
+        username, base_url, metadata.get("fingerprint", ""), metadata.get("email", ""),
+        metadata.get("display_name", ""), metadata.get("target_type", ""),
+        "1" if metadata.get("arcanechat_only") else "0", metadata.get("relative_time", ""),
+        "1" if metadata.get("verified") else "0",
+    )
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
 def format_fingerprint_groups(raw_hex: str) -> Tuple[str, str]:
@@ -212,7 +297,9 @@ def format_updated_time(linked_at_iso: str, updated_at_iso: str) -> str:
     return format_relative_time(updated_at_iso)
 
 
-def parse_invite_metadata(invite_link: str, linked_at_iso: str = "", updated_at_iso: str = "") -> Dict[str, Any]:
+def parse_invite_metadata(
+    invite_link: str, linked_at_iso: str = "", updated_at_iso: str = "", verified: bool = False, light: bool = False
+) -> Dict[str, Any]:
     """
     Parse Delta Chat invite link and return structured metadata:
     - fingerprint (40 hex string)
@@ -227,6 +314,10 @@ def parse_invite_metadata(invite_link: str, linked_at_iso: str = "", updated_at_
     - relative_time (formatted claim date)
     - updated_time (formatted date of the last link change, "" if unchanged since the claim)
     - canonical_link (clean invite URL)
+    - verified (the `verified` argument: the claim is proven to belong to this key, see database.py)
+
+    `light` skips the identicon, emoji hash and fingerprint formatting, for callers that only need
+    fingerprint, type and address (the contact sync parses every claim).
     """
     result: Dict[str, Any] = {
         "fingerprint": "",
@@ -237,9 +328,10 @@ def parse_invite_metadata(invite_link: str, linked_at_iso: str = "", updated_at_
         "arcanechat_only": False,
         "identicon": "",
         "emoji_hash": "",
-        "relative_time": format_relative_time(linked_at_iso),
-        "updated_time": format_updated_time(linked_at_iso, updated_at_iso),
+        "relative_time": "" if light else format_relative_time(linked_at_iso),
+        "updated_time": "" if light else format_updated_time(linked_at_iso, updated_at_iso),
         "canonical_link": invite_link,
+        "verified": bool(verified),
     }
 
     if not invite_link or "/#" not in invite_link:
@@ -262,9 +354,10 @@ def parse_invite_metadata(invite_link: str, linked_at_iso: str = "", updated_at_
     # Clean fingerprint
     clean_fp = re.sub(r"[^0-9A-Fa-f]", "", fp_part).upper()
     result["fingerprint"] = clean_fp
-    result["formatted_fp"] = format_fingerprint_groups(clean_fp)
-    result["identicon"] = generate_symmetric_identicon(clean_fp)
-    result["emoji_hash"] = generate_emoji_hash(clean_fp, count=5)
+    if not light:
+        result["formatted_fp"] = format_fingerprint_groups(clean_fp)
+        result["identicon"] = generate_symmetric_identicon(clean_fp)
+        result["emoji_hash"] = generate_emoji_hash(clean_fp, count=5)
 
     # Parse query parameters
     if query_str:
@@ -314,6 +407,7 @@ def update_invite_link_contact_info(
     new_email: Optional[str] = None,
     new_display_name: Optional[str] = None,
     new_relays: Optional[List[str]] = None,
+    allow_chat_links: bool = False,
 ) -> Tuple[str, bool]:
     """
     Updates email, relay and display_name parameters in a personal Delta Chat invite link if changed.
@@ -322,6 +416,8 @@ def update_invite_link_contact_info(
     `new_relays` is the contact's relay list from their key (newest core publishes it there).
     When given, `a` becomes one of those relays (`new_email` if listed, else the current `a`
     if still listed, else the first relay) and `r` lists the others, as the core's own links do.
+    `allow_chat_links` also rewrites group, channel and ArcaneChat links (`g`, `b`, `z`): used when a
+    user links their own key, so the address and inviter name in it are the owner's, not typed text.
     Returns (updated_link, is_changed).
     """
     if not invite_link or "/#" not in invite_link:
@@ -340,7 +436,7 @@ def update_invite_link_contact_info(
     changed = False
 
     # Do not mutate group, channel or ArcaneChat admin-group (`z`) invite links
-    if "g" in params or "b" in params or "z" in params:
+    if not allow_chat_links and ("g" in params or "b" in params or "z" in params):
         return invite_link, False
 
     current_email = params.get("a", [""])[0].strip()
@@ -452,6 +548,8 @@ def generate_svg_card(username: str, metadata: Dict[str, Any], base_url: str = "
         detail_label = "Email"
         detail_val = xml_escape(email or "Not specified")
 
+    footer_label = "Verified invite short link" if metadata.get("verified") else "Invite short link"
+
     fg_r, fg_g, fg_b = get_color_from_fingerprint(fp)
     fg_color = f"rgb({fg_r}, {fg_g}, {fg_b})"
 
@@ -545,7 +643,7 @@ def generate_svg_card(username: str, metadata: Dict[str, Any], base_url: str = "
     {emojis_svg}
 
     <line x1="90" y1="490" x2="1110" y2="490" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
-    <text x="90" y="535" font-family="{sans_font}" font-size="18" fill="#64748b">Verified invite short link: <tspan fill="#38bdf8">{base_url}/{username}</tspan></text>
+    <text x="90" y="535" font-family="{sans_font}" font-size="18" fill="#64748b">{footer_label}: <tspan fill="#38bdf8">{base_url}/{username}</tspan></text>
 </svg>"""
     return svg
 
@@ -557,32 +655,30 @@ def generate_og_png_bytes(username: str, metadata: Dict[str, Any], base_url: str
     Guarantees full compatibility across Telegram, WhatsApp, Twitter, Discord, iMessage.
     """
     fp = metadata.get("fingerprint", "")
-    updated_at = metadata.get("relative_time", "")
-    cache_key = f"{username}:{fp}:{updated_at}"
+    cache_key = card_cache_key(username, metadata, base_url)
 
-    if cache_key in _PNG_CACHE:
-        return _PNG_CACHE[cache_key]
+    cached = _PNG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
+    with _RENDER_SLOTS:
+        # another request may have rendered the same card while this one waited for a slot
+        cached = _PNG_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        return _render_og_png(username, metadata, base_url, fp, cache_key)
+
+
+def _render_og_png(username: str, metadata: Dict[str, Any], base_url: str, fp: str, cache_key: str) -> bytes:
     svg_text = generate_svg_card(username, metadata, base_url=base_url)
 
     if HAS_RESVG:
         try:
-            # Common Linux and macOS font directories
-            search_dirs = [
-                "/usr/share/fonts",
-                "/usr/local/share/fonts",
-                "/usr/share/fonts/truetype",
-                "/System/Library/Fonts",
-                "/Library/Fonts",
-            ]
-            valid_dirs = [d for d in search_dirs if os.path.exists(d)]
             png_bytes = resvg_py.svg_to_bytes(
                 svg_text,
-                font_dirs=valid_dirs if valid_dirs else None,
+                font_dirs=_FONT_DIRS if _FONT_DIRS else None,
             )
-            if len(_PNG_CACHE) >= _PNG_CACHE_MAX_ITEMS:
-                _PNG_CACHE.pop(next(iter(_PNG_CACHE)))
-            _PNG_CACHE[cache_key] = png_bytes
+            _PNG_CACHE.put(cache_key, username, png_bytes)
             return png_bytes
         except Exception:
             pass
@@ -669,59 +765,85 @@ def generate_og_png_bytes(username: str, metadata: Dict[str, Any], base_url: str
 
     # Footer
     draw.line([90, 490, 1110, 490], fill=(255, 255, 255, 20), width=1)
-    draw.text((90, 520), f"Verified invite short link: {base_url}/{username}", font=font_body, fill=(100, 116, 139))
+    draw.text((90, 520), f"{'Verified invite short link' if metadata.get('verified') else 'Invite short link'}: {base_url}/{username}", font=font_body, fill=(100, 116, 139))
 
     # Convert to PNG buffer
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     png_bytes = buf.getvalue()
 
-    # Store in LRU cache
-    if len(_PNG_CACHE) >= _PNG_CACHE_MAX_ITEMS:
-        _PNG_CACHE.pop(next(iter(_PNG_CACHE)))
-    _PNG_CACHE[cache_key] = png_bytes
-
+    _PNG_CACHE.put(cache_key, username, png_bytes)
     return png_bytes
 
 
 def generate_og_webp_bytes(
     username: str, metadata: Dict[str, Any], base_url: str = "https://deltachat.id"
 ) -> bytes:
-    """Generate lightweight (~20KB) WebP card for instant Delta Chat messenger transmission."""
+    """Generate lightweight (~20KB) WebP card for instant Delta Chat messenger transmission.
+    Cached like the PNG: a /username reply used to re-encode the WebP every time."""
+    cache_key = card_cache_key(username, metadata, base_url)
+    cached = _WEBP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     png_bytes = generate_og_png_bytes(username, metadata, base_url=base_url)
     if not png_bytes:
         return b""
     try:
         from PIL import Image
 
-        img = Image.open(io.BytesIO(png_bytes))
-        out = io.BytesIO()
-        img.save(out, format="WEBP", quality=85, method=6)
-        return out.getvalue()
+        with _RENDER_SLOTS:
+            img = Image.open(io.BytesIO(png_bytes))
+            out = io.BytesIO()
+            # method 4 is about 4x faster than 6 for a file a few percent larger
+            img.save(out, format="WEBP", quality=85, method=4)
+        webp_bytes = out.getvalue()
     except Exception:
         return png_bytes
+    _WEBP_CACHE.put(cache_key, username, webp_bytes)
+    return webp_bytes
 
 
 def get_or_create_card_webp_path(
     username: str, metadata: Dict[str, Any], base_url: str = "https://deltachat.id"
 ) -> Optional[str]:
-    """Generate and write cached WebP card image file to temp directory for Delta Chat file attachments."""
+    """Generate and write cached WebP card image file to temp directory for Delta Chat file attachments.
+
+    The file name carries a hash of the card, so a changed card is a new file and a card that is
+    still cached is not written again."""
     try:
         clean_username = username.strip().lower()
+        cache_key = card_cache_key(clean_username, metadata, base_url)
+        known = _WEBP_PATHS.get(cache_key)
+        if known and os.path.exists(known):
+            return known
+
         webp_bytes = generate_og_webp_bytes(clean_username, metadata, base_url=base_url)
         if not webp_bytes:
             return None
 
         cards_dir = os.path.join(tempfile.gettempdir(), "deltachat_cards")
         os.makedirs(cards_dir, exist_ok=True)
-        file_path = os.path.join(cards_dir, f"{clean_username}.webp")
-        with open(file_path, "wb") as f:
+        file_path = os.path.join(cards_dir, f"{clean_username}-{cache_key[:12]}.webp")
+        tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp_path, "wb") as f:
             f.write(webp_bytes)
+        os.replace(tmp_path, file_path)
+        # older versions of this name's card are not needed any more
+        own_file = re.compile(rf"{re.escape(clean_username)}-[0-9a-f]{{12}}\.webp")
+        for entry in os.listdir(cards_dir):
+            if own_file.fullmatch(entry) and entry != os.path.basename(file_path):
+                try:
+                    os.remove(os.path.join(cards_dir, entry))
+                except OSError:
+                    pass
+        _WEBP_PATHS.put(cache_key, clean_username, file_path)
         return file_path
     except Exception:
         return None
 
 
-def clear_png_cache():
-    """Clear in-memory PNG cache."""
-    _PNG_CACHE.clear()
+def clear_png_cache(username: Optional[str] = None):
+    """Drop cached cards: those of one username, or all of them without an argument."""
+    _PNG_CACHE.drop(username)
+    _WEBP_CACHE.drop(username)
+    _WEBP_PATHS.drop(username)

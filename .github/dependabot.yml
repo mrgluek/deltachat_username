@@ -1,0 +1,16 @@
+# Dependencies are pinned exactly (requirements.txt with hashes, the base image by digest), so
+# security fixes arrive as reviewed pull requests instead of with the next rebuild.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"

@@ -118,8 +118,16 @@ class TestSyncClaim(unittest.TestCase):
         self.assertEqual(database.get_username_claim("other")["invite_link"], other)
 
     def test_group_link_is_not_touched(self):
+        # a group link in a 1:1 chat is verified by key like any other, but never rewritten
         group = BOB_LINK + "&x=abcdefghijkl&g=Team"
         database.claim_username("team", group, "42")
+        self.assertFalse(contact_sync.sync_claim(self.bot, 1, database.get_username_claim("team"), 10))
+        claim = database.get_username_claim("team")
+        self.assertEqual(claim["invite_link"], group)
+        self.assertEqual(claim["verified"], 1)
+
+    def test_group_owned_claim_makes_no_rpc_call(self):
+        database.claim_username("team", BOB_LINK + "&x=abcdefghijkl&g=Team", "42", owner_kind="group")
         self.assertFalse(contact_sync.sync_claim(self.bot, 1, database.get_username_claim("team"), 10))
         self.bot.rpc.get_contact.assert_not_called()
 
@@ -133,8 +141,15 @@ class TestSyncClaim(unittest.TestCase):
         database.claim_username("bob", BOB_LINK, "42")
         database.claim_username("chan", BOB_LINK + "&x=abcdefghijkl&j=1&b=News", "admin_chan")
         self.bot.rpc.get_full_chat_by_id.return_value = SimpleNamespace(contact_ids=[1, 10])
+        self.bot.rpc.get_contacts_by_ids.return_value = {"10": self.bot.rpc.get_contact.return_value}
         self.assertEqual(contact_sync.sync_all_claims(self.bot, 1), 1)
         self.bot.rpc.get_full_chat_by_id.assert_called_once_with(1, 42)
+        claim = database.get_username_claim("bob")
+        self.assertEqual((claim["owner_kind"], claim["owner_contact_id"], claim["verified"]), ("contact", 10, 1))
+        # the second pass needs no chat lookup any more
+        self.bot.rpc.get_full_chat_by_id.reset_mock()
+        contact_sync.sync_all_claims(self.bot, 1)
+        self.bot.rpc.get_full_chat_by_id.assert_not_called()
 
 
 if __name__ == "__main__":
