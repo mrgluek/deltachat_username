@@ -53,9 +53,9 @@ services:
       - SETGID
     security_opt:
       - no-new-privileges:true
-    pids_limit: 512
     deploy:
       resources:
         limits:
           cpus: '2'
           memory: 2G
+          pids: 512

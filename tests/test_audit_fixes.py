@@ -556,8 +556,10 @@ class TestDeployFiles(unittest.TestCase):
 
     def test_container_is_hardened(self):
         compose = self.read("docker-compose.yml")
-        for needle in ("read_only: true", "cap_drop", "no-new-privileges:true", "pids_limit", "tmpfs"):
+        for needle in ("read_only: true", "cap_drop", "no-new-privileges:true", "pids: 512", "tmpfs"):
             self.assertIn(needle, compose)
+        # Compose v5.7 rejects pids_limit next to deploy.resources.limits.pids
+        self.assertNotIn("pids_limit", compose)
         self.assertIn("ALLOWED_HOSTS", compose)
         self.assertIn("TRUSTED_PROXIES", compose)
         dockerfile = self.read("Dockerfile")
