@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-12-04
+
+Dependency updates only; no behaviour change.
+
+### Changed
+- `deltachat-rpc-server` 2.66.0 to 2.69.0 (#11).
+- `qrcode` 7.4.2 to 8.2 (#10).
+- GitHub Actions: `actions/checkout` 4 to 7 (#7), `actions/setup-python` 5 to 7 (#8).
+
 ## [1.19.0] - 2026-12-01
 
 Fixes all 12 findings of the security and load audit of v1.18.3 (1 high, 5 medium, 6 low).
