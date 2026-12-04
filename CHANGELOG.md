@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-12-04
+
+Dependency updates only; no bot code changed.
+
+### Changed
+- **Delta Chat Core 2.69.0**: `deltachat-rpc-server` is pinned to 2.69.0 (was 2.66.0).
+- **qrcode 8.2**: raised from 7.4.2.
+- **CI**: `actions/checkout` 4 to 7 and `actions/setup-python` 5 to 7.
+
 ## [1.19.0] - 2026-12-01
 
 Fixes all 12 findings of the security and load audit of v1.18.3 (1 high, 5 medium, 6 low).

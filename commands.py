@@ -31,7 +31,7 @@ from formatting import (
 )
 from ratelimit import SlidingWindowLimiter
 
-VERSION = "1.19.0"
+VERSION = "1.19.1"
 
 dc_cli = BotCli("usernamebot")
 
