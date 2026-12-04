@@ -2,7 +2,7 @@
 #   uv pip compile requirements.in --universal --python-version 3.11 --generate-hashes -o requirements.txt
 # Upgrade on purpose (read the changelogs), then run the tests and rebuild the image.
 deltabot-cli==8.1.2
-deltachat2[full]<1.0.0
+deltachat2[full]<2.0.0
 deltachat-rpc-server==2.69.0
 fastapi>=0.100.0,<1.0.0
 uvicorn>=0.22.0,<1.0.0

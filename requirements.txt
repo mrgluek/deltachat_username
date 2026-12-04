@@ -22,6 +22,10 @@ click==8.5.1 \
     --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37 \
     --hash=sha256:9bbfada76703fd1d784b83eea012e3e8c6a001a876543ef104fa56aaaeb072b4
     # via uvicorn
+dacite==1.9.3 \
+    --hash=sha256:0941c63c6c87eb148cea1560ef65db883a1515bd1440275ad1b9330806ba4be8 \
+    --hash=sha256:709a5ce19b3e888ddc488aa07c3cb6c9829197645e5ecd4e517a7cc1d9f40529
+    # via deltachat2
 deltabot-cli==8.1.2 \
     --hash=sha256:0c6dda131e670f8eaa8a8f7c006b7e57b0e0e90addba80b39751646520c6cf3e \
     --hash=sha256:62d10c5a524de008c12940d66813dca2e1bfcac1176df46a3f7cdc0ed1b5bf0a
@@ -41,9 +45,9 @@ deltachat-rpc-server==2.69.0 \
     # via
     #   -r requirements.in
     #   deltachat2
-deltachat2[full]==0.10.0 \
-    --hash=sha256:b20ff04b295ddebd981bb9be9185868ce5448c83b0ddfb064bef77706a3dbd45 \
-    --hash=sha256:b27f2f46cfb378b276a530f7f8eb475aa113339d2136825539332823cbb5a389
+deltachat2[full]==1.0.3 \
+    --hash=sha256:585edac2bd955af8d0ad65c05af98ce412841a58bfef6ff1ca77df0d02f56c2b \
+    --hash=sha256:9ad9e85e374028063a3db79fe24dfbd9310bf17c36d04363ff74f4f4c07a49ce
     # via
     #   -r requirements.in
     #   deltabot-cli
