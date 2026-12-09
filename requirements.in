@@ -4,7 +4,7 @@
 deltabot-cli==8.1.2
 deltachat2[full]<1.0.0
 deltachat-rpc-server==2.69.0
-fastapi>=0.100.0,<1.0.0
+fastapi>=0.165.2,<1.0.0
 uvicorn>=0.22.0,<1.0.0
 qrcode>=8.2,<9.0.0
 pillow>=13.0.0,<14.0.0
