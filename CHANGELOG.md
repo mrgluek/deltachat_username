@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.19.3] - 2026-12-18
+
+Dependency update only; no bot code changed.
+
+### Changed
+- **Delta Chat Core 2.71.0**: `deltachat-rpc-server` is pinned to 2.71.0 (was 2.69.0). Core 2.71 removes the `is_key_contact` contact field; 1.19.2 already handles its absence. Tested with the real 2.71.0 wheel (unit tests and an rpc-server start).
+
 ## [1.19.2] - 2026-12-18
 
 Compatibility with Delta Chat Core 2.71, which removes the `is_key_contact` field of contacts. The core pin stays at 2.69.0; this works on 2.66 to 2.70 and 2.71+.
