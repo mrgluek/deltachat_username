@@ -14,6 +14,7 @@ os.environ.setdefault("DB_PATH", tmp_db.name)
 import contact_sync
 import database
 import identicon
+from deltachat2 import AttrDict
 
 BOB_FP = "0ECC037BAD768C41CA99B1F5F0B80E7D5DB13122"
 
@@ -135,6 +136,43 @@ class TestSyncClaim(unittest.TestCase):
         self.bot.rpc.get_contact.return_value = SimpleNamespace(address="bob@example.net", is_key_contact=False)
         database.claim_username("bob", BOB_LINK, "42")
         self.assertFalse(contact_sync.sync_claim(self.bot, 1, database.get_username_claim("bob"), 10))
+
+    def _payload(self, **extra):
+        # a real deltachat2 contact as the rpc returns it (camelCase on the wire)
+        return AttrDict({"address": "bob@example.net", "authName": "Bobby", "name": "", **extra})
+
+    def test_core_271_contact_without_is_key_contact(self):
+        # core 2.71 removed the field: absent means key contact
+        self.bot.rpc.get_contact.return_value = self._payload()
+        self.assertFalse(hasattr(self.bot.rpc.get_contact.return_value, "is_key_contact"))
+        database.claim_username("bob", BOB_LINK, "42")
+        self.assertTrue(contact_sync.sync_claim(self.bot, 1, database.get_username_claim("bob"), 10))
+        self.assertEqual(_params(database.get_username_claim("bob")["invite_link"])["n"], ["Bobby"])
+
+    def test_core_266_contact_with_is_key_contact(self):
+        self.bot.rpc.get_contact.return_value = self._payload(isKeyContact=True)
+        database.claim_username("bob", BOB_LINK, "42")
+        self.assertTrue(contact_sync.sync_claim(self.bot, 1, database.get_username_claim("bob"), 10))
+
+    def test_core_266_address_contact_is_skipped(self):
+        self.bot.rpc.get_contact.return_value = self._payload(isKeyContact=False)
+        database.claim_username("bob", BOB_LINK, "42")
+        self.assertFalse(contact_sync.sync_claim(self.bot, 1, database.get_username_claim("bob"), 10))
+
+    def test_is_key_contact_helper(self):
+        self.assertTrue(contact_sync.is_key_contact(self._payload()))
+        self.assertTrue(contact_sync.is_key_contact(self._payload(isKeyContact=True)))
+        self.assertFalse(contact_sync.is_key_contact(self._payload(isKeyContact=False)))
+        self.assertFalse(contact_sync.is_key_contact(None))
+
+    @patch("contact_sync._is_private_chat", return_value=True)
+    def test_sync_all_claims_without_is_key_contact(self, _private):
+        contact = self._payload()
+        database.claim_username("bob", BOB_LINK, "42")
+        self.bot.rpc.get_full_chat_by_id.return_value = SimpleNamespace(contact_ids=[1, 10])
+        self.bot.rpc.get_contacts_by_ids.return_value = {"10": contact}
+        self.bot.rpc.get_contact.return_value = contact
+        self.assertEqual(contact_sync.sync_all_claims(self.bot, 1), 1)
 
     @patch("contact_sync._is_private_chat", return_value=True)
     def test_sync_all_claims(self, _private):
