@@ -65,11 +65,18 @@ def _link_summary(link: str) -> dict:
     return identicon.parse_invite_metadata(link, light=True)
 
 
+def is_key_contact(contact) -> bool:
+    """False only for a contact the core explicitly marks as an address contact. Core 2.71 removed
+    the `is_key_contact` field (every contact there is a key contact), so an absent field counts as
+    a key contact; the fingerprint comparison that follows decides what is trusted."""
+    return bool(contact) and getattr(contact, "is_key_contact", True) is not False
+
+
 def evaluate_claim(claim: dict, contact, info: str, self_fp: Optional[str], contact_id=None) -> dict:
     """What should change in a claim given its owner's contact and encryption info: a dict of
     column updates (empty if nothing). Pure: no RPC and no database access."""
     meta = _link_summary(claim.get("invite_link") or "")
-    if not meta.get("fingerprint") or not contact or not getattr(contact, "is_key_contact", False):
+    if not meta.get("fingerprint") or not contact or not is_key_contact(contact):
         return {}
     fp = dc_fingerprint.fingerprint_from_info(info, self_fp, contact_id)
     if fp is None:
@@ -128,7 +135,7 @@ def sync_claim(bot, accid: int, claim: dict, contact_id: int) -> bool:
     if not meta.get("fingerprint"):
         return False
     contact = bot.rpc.get_contact(accid, contact_id)
-    if not contact or not getattr(contact, "is_key_contact", False):
+    if not contact or not is_key_contact(contact):
         return False
     info = bot.rpc.get_contact_encryption_info(accid, contact_id)
     self_fp = dc_fingerprint.get_self_fingerprint(bot.rpc, accid)
@@ -244,7 +251,7 @@ def sync_all_claims(bot, accid: int) -> int:
             self_fp = dc_fingerprint.get_self_fingerprint(bot.rpc, accid) or ""
         for row in need_contact:
             contact = contacts.get(row["owner_contact_id"])
-            if not contact or not getattr(contact, "is_key_contact", False):
+            if not contact or not is_key_contact(contact):
                 continue
             try:
                 info = bot.rpc.get_contact_encryption_info(accid, row["owner_contact_id"])
