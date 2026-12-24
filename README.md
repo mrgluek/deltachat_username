@@ -81,8 +81,8 @@ Releasing: merge, then `git tag -a vX.Y.Z -m "..." <commit> && git push origin v
 | `/username` | All | Check your current chat's registered username and short link. |
 | `/username <name>` | All | Look up short link for any registered username. |
 | `/link <name> <url>` | Private | Bind custom username & invite link (replaces old username if present). |
-| `/link <name>` | Group | Auto-generate group invite link and bind username. |
-| `/unlink` | All | Unlink registered username from current chat. |
+| `/link <name>` | Group | Auto-generate group invite link and bind username (renaming: the member who registered it, or the admin). |
+| `/unlink` | All | Unlink registered username from current chat (in a group: the member who registered it, or the admin). |
 | `/unlink <name>` | Admin | Force-unlink a registered username. |
 | `/verify <name>` | Admin | Mark a claim as verified by hand (for claims from before 1.19.0 that the sync cannot verify). |
 | `/help` | All | Show command help and bot info. |
@@ -95,7 +95,7 @@ Releasing: merge, then `git tag -a vX.Y.Z -m "..." <commit> && git push origin v
 | `/addtransport <uri/creds>` | Admin (Private) | Add a backup mail transport relay. |
 | `/rmtransport <addr>` | Admin | Remove a configured mail transport. |
 
-Limits: a sender gets 8 commands a minute (20 per chat); over that the bot stays silent. `/link` changes are limited to 10 an hour per sender, and one key can hold 3 group usernames. In a group, `/link <name>` is the only form for non-admins. Only the key that made a claim in a private chat can change or remove it. See `.env.example` for all settings.
+Limits: a sender gets 8 commands a minute (20 per chat); over that the bot stays silent. `/link` changes are limited to 10 an hour per sender, and one key can hold 3 group usernames. In a group, `/link <name>` is the only form for non-admins. Only the key that made a claim in a private chat can change or remove it. A group's username can be renamed or unlinked only by the member who registered it and by the bot admin; a group username with no recorded key (registered before 1.19.0, or by the admin) is managed by the admin only. To hand it to a member, the admin sends `/unlink` in the group and the member sends `/link <name>`. See `.env.example` for all settings.
 
 Relay selection and failover are handled by the Delta Chat core (2.61+): it keeps sending through the relay that last worked and moves to the next one only if it cannot connect, so the relay used for sending can differ from the account's main address. `/transports` shows which relay that is, the core's send queue, and per relay the incoming status, the last received message and mailbox storage. The former `/setprimary` and `/resilient` commands are deprecated and only reply with this explanation.
 

@@ -233,10 +233,14 @@ def _owner_scope_sql(account_id: Optional[int]) -> tuple:
 
 
 def _key_scope_sql(key_fingerprint: Optional[str]) -> tuple:
-    """SQL and args limiting a lookup in a 1:1 chat to the claims of one key (and old rows without a key)."""
+    """SQL and args limiting a lookup in a 1:1 chat to the claims of one key (and old rows without a
+    key, except group claims)."""
     if not key_fingerprint:
         return "", ()
-    return " AND (owner_fingerprint IS NULL OR owner_fingerprint = ?)", (key_fingerprint.upper(),)
+    return (
+        " AND (owner_fingerprint = ? OR (owner_fingerprint IS NULL AND owner_kind IS NOT 'group'))",
+        (key_fingerprint.upper(),),
+    )
 
 
 def get_username_by_chat(
@@ -256,6 +260,22 @@ def get_username_by_chat(
             )
             row = cursor.fetchone()
             return dict(row) if row else None
+        finally:
+            conn.close()
+
+
+def get_chat_claims(chat_id: str, account_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Every claim stored for a chat, whoever made it: what a change in a group would replace."""
+    scope_sql, scope_args = _owner_scope_sql(account_id)
+    with _lock:
+        conn = get_connection()
+        try:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql, (str(chat_id), *scope_args)
+            )
+            return [dict(r) for r in cursor.fetchall()]
         finally:
             conn.close()
 
@@ -445,7 +465,8 @@ def unlink_chat_username(
 ) -> Optional[str]:
     """Remove the claim of a chat. It is only removed for the account it belongs to and, with
     require_key (1:1 chats), only when the stored owner key is the sender's key; a claim without a
-    stored key (old rows) is removed on the chat id alone."""
+    stored key (old rows) is removed on the chat id alone, unless it is a group claim. Who may remove
+    a group's claim is decided by the caller."""
     str_chat_id = str(chat_id)
     scope_sql, scope_args = _owner_scope_sql(account_id)
     with _lock:
@@ -454,7 +475,7 @@ def unlink_chat_username(
             cursor = conn.cursor()
             key_sql, key_args = _key_scope_sql(sender_fingerprint) if require_key else ("", ())
             if require_key and not sender_fingerprint:
-                key_sql, key_args = " AND owner_fingerprint IS NULL", ()
+                key_sql, key_args = " AND owner_fingerprint IS NULL AND owner_kind IS NOT 'group'", ()
             cursor.execute(
                 "SELECT username, owner_fingerprint FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql + key_sql,
                 (str_chat_id, *scope_args, *key_args),

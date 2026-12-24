@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.19.4] - 2026-12-24
+
+### Changed
+- **Group Name Permissions**: a group's username can be renamed or unlinked by the member who registered it and by the bot admin. Group usernames with no recorded key (registered before 1.19.0, or by the admin) are managed by the admin only; to hand one to a member, send `/unlink` in the group as admin and let the member send `/link <name>`. A change made by the admin with `/link` keeps the registering member's rights. `/help` and the README say who can do what.
+
 ## [1.19.3] - 2026-12-18
 
 Dependency update only; no bot code changed.
