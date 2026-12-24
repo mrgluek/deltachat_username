@@ -31,7 +31,7 @@ from formatting import (
 )
 from ratelimit import SlidingWindowLimiter
 
-VERSION = "1.19.3"
+VERSION = "1.19.4"
 
 dc_cli = BotCli("usernamebot")
 
@@ -48,6 +48,10 @@ CARD_QUEUE_LIMIT = int(os.getenv("CARD_QUEUE_LIMIT", "20"))
 _card_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="card")
 _card_slots = threading.BoundedSemaphore(CARD_QUEUE_LIMIT)
 
+GROUP_PERMISSION_REPLY = (
+    "❌ Only the member who registered this group's username, or the bot administrator, can rename or unlink it."
+)
+
 # --- DELTA CHAT BOT EVENT HANDLERS ---
 
 
@@ -63,6 +67,7 @@ def get_help_text(bot, accid: int, from_id: int) -> str:
         f"/username <name> — Look up direct Delta Chat invite link for any registered username\n"
         f"/link <name> <link> — Bind username to invite link (Group: `/link <name>`)\n"
         f"/unlink — Unlink registered username from this chat\n"
+        f"In a group, only the member who registered its username (or the bot admin) can rename or unlink it.\n"
         f"/donate — Support bot development ❤️\n"
         f"/help — Show this help message\n\n"
     )
@@ -145,16 +150,27 @@ def _key_of_contact(bot, accid: int, contact_id: int):
 def _claim_is_owned(claim: dict, accid: int, chat_id: int, sender_fp, group: bool) -> bool:
     """Whether this chat owns the claim. The local chat id is only a number of the core's own
     database, so the account must match, and in a 1:1 chat so must the owner's key (rows without a
-    stored key or account, from before v1.19.0, are matched on what they have)."""
+    stored key or account, from before v1.19.0, are matched on what they have; a group claim without
+    a key is never a 1:1 chat's). In a group this says that the name is the group's, not that the
+    sender may change it: see _is_registrant."""
     if str(claim.get("claimed_by_chat_id")) != str(chat_id):
         return False
     owner_account = claim.get("owner_account_id")
     if owner_account is not None and owner_account != accid:
         return False
     stored_fp = claim.get("owner_fingerprint")
-    if not group and stored_fp and (not sender_fp or stored_fp.upper() != sender_fp.upper()):
-        return False
+    if not group:
+        if not stored_fp:
+            return claim.get("owner_kind") != "group"
+        if not sender_fp or stored_fp.upper() != sender_fp.upper():
+            return False
     return True
+
+
+def _is_registrant(claims: list, sender_fp) -> bool:
+    """Whether every one of these claims records the sender's key. A claim without a recorded key
+    has no registrant."""
+    return bool(sender_fp) and all((c.get("owner_fingerprint") or "").upper() == sender_fp.upper() for c in claims)
 
 
 def _chat_claim(bot, accid: int, msg, is_group: bool):
@@ -379,11 +395,15 @@ def link_command(bot, accid, event):
             reply(f"Username `{target_username}` is already taken by another user/chat. Please choose another.")
             return
 
+        chat_claims = database.get_chat_claims(msg.chat_id, account_id=accid)
         sender_fp = None
         if not is_admin:
             sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
             if not sender_fp:
                 reply("❌ I can't see your key yet, so I can't tell who is claiming. Write to me in an encrypted chat first.")
+                return
+            if chat_claims and not _is_registrant(chat_claims, sender_fp):
+                reply(GROUP_PERMISSION_REPLY)
                 return
             held = database.count_group_claims_by_owner(sender_fp, exclude_chat_id=str(msg.chat_id))
             if held >= GROUP_CLAIMS_PER_KEY:
@@ -406,8 +426,13 @@ def link_command(bot, accid, event):
                 reply(f"❌ Could not generate group invite link: {e}")
                 return
 
-        prev_claim = database.get_username_by_chat(msg.chat_id, account_id=accid)
-        old_username = prev_claim["username"] if (prev_claim and prev_claim["username"] != target_username) else None
+        old_username = next((c["username"] for c in chat_claims if c["username"] != target_username), None)
+        owner_fp = sender_fp
+        if is_admin:
+            # A change made by the admin leaves the member who registered the group's name in charge of it
+            owner_fp = next(
+                (c["owner_fingerprint"] for c in chat_claims if c.get("owner_kind") in (None, "group")), None
+            )
 
         database.claim_username(
             target_username,
@@ -415,7 +440,7 @@ def link_command(bot, accid, event):
             msg.chat_id,
             verified=True,  # made by the bot for this group, or set by the admin
             owner_kind="group",
-            owner_fingerprint=sender_fp,
+            owner_fingerprint=owner_fp,
             owner_account_id=accid,
         )
         identicon.clear_png_cache(target_username)
@@ -588,14 +613,22 @@ def unlink_command(bot, accid, event):
         return
 
     # Case 2: /unlink without parameters (Unlink current chat's username): only the chat's own
-    # claim, of this account, and in a 1:1 chat only for the key that made it
-    is_group = is_group_chat(bot, accid, msg.chat_id)
-    sender_fp = None
-    if not is_group:
+    # claim, of this account, and only for the key that made it (in a group also for the admin)
+    if is_group_chat(bot, accid, msg.chat_id):
+        claims = database.get_chat_claims(msg.chat_id, account_id=accid)
+        unbound = None
+        if claims:
+            sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
+            if not _is_registrant(claims, sender_fp) and not _is_dc_admin(bot, accid, msg.from_id):
+                _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=GROUP_PERMISSION_REPLY))
+                return
+            unbound = claims[0]["username"]
+            database.unlink_username(unbound)
+    else:
         sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
-    unbound = database.unlink_chat_username(
-        msg.chat_id, account_id=accid, sender_fingerprint=sender_fp, require_key=not is_group
-    )
+        unbound = database.unlink_chat_username(
+            msg.chat_id, account_id=accid, sender_fingerprint=sender_fp, require_key=True
+        )
     if unbound:
         identicon.clear_png_cache(unbound)
         _dc_send_msg_with_stats(
