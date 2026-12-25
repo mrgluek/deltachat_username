@@ -1,6 +1,6 @@
 # Pinned by digest so that a rebuild cannot pull a different base image; Dependabot (see
 # .github/dependabot.yml) proposes new digests, which are reviewed like any other change.
-FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 WORKDIR /app
 # util-linux (setpriv) is part of the base image. No git: nothing in the container uses it. /home/app is
 # 755 so that the entrypoint, which runs as root without DAC_OVERRIDE, can reach the mounted account directory.
