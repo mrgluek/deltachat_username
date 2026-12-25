@@ -174,11 +174,15 @@ BOT_COMMANDS = frozenset(
     }
 )
 _global_limiter = SlidingWindowLimiter(COMMAND_GLOBAL_RATE_LIMIT, COMMAND_RATE_WINDOW)
+# that the global budget is used up is logged once per window, not on every dropped command
+_global_log = SlidingWindowLimiter(1, COMMAND_RATE_WINDOW)
 _sender_limiter = SlidingWindowLimiter(COMMAND_RATE_LIMIT, COMMAND_RATE_WINDOW)
 _chat_limiter = SlidingWindowLimiter(COMMAND_CHAT_RATE_LIMIT, COMMAND_RATE_WINDOW)
 
 
-def command_allowed(accid: int, chat_id: int, from_id: int, command: str = "", is_admin=None) -> bool:
+def command_allowed(
+    accid: int, chat_id: int, from_id: int, command: str = "", is_admin=None, logger=None
+) -> bool:
     """Count one command against the sender's, the chat's and the global budget. `is_admin` is only
     asked when the global budget is used up."""
     if not _sender_limiter.hit((accid, from_id)):
@@ -187,7 +191,14 @@ def command_allowed(accid: int, chat_id: int, from_id: int, command: str = "", i
         return False
     if command not in BOT_COMMANDS or _global_limiter.hit("all"):
         return True
-    return bool(is_admin and is_admin())
+    if is_admin and is_admin():
+        return True
+    if logger and _global_log.hit("all"):
+        logger.warning(
+            f"Global limit of {COMMAND_GLOBAL_RATE_LIMIT} commands per {COMMAND_RATE_WINDOW} s reached: "
+            "not answering until the window has passed"
+        )
+    return False
 
 
 def prune_command_limits() -> None:
@@ -202,6 +213,7 @@ def clear_command_limits() -> None:
     _sender_limiter.clear()
     _chat_limiter.clear()
     _global_limiter.clear()
+    _global_log.clear()
     _other_bot_cache.clear()
 
 
@@ -248,6 +260,7 @@ def setup_custom_command_parser(bot, allowed_prefixes):
         if command and not command_allowed(
             accid, event.msg.chat_id, event.msg.from_id, command,
             is_admin=lambda: _is_dc_admin(bot, accid, event.msg.from_id),
+            logger=bot.logger,
         ):
             bot.logger.debug(f"Command {event.command} from contact {event.msg.from_id} dropped: rate limit")
             event.command = ""

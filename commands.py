@@ -48,6 +48,8 @@ _link_limiter = SlidingWindowLimiter(LINK_CHANGES_PER_HOUR, 3600)
 # bound what many accounts can take
 NEW_NAMES_PER_HOUR = int(os.getenv("NEW_NAMES_PER_HOUR", "30"))
 _new_name_limiter = SlidingWindowLimiter(NEW_NAMES_PER_HOUR, 3600, max_keys=4)
+# that the common budget is used up is logged once an hour, not on every refusal
+_new_name_log = SlidingWindowLimiter(1, 3600, max_keys=4)
 
 # /names: names per reply. /unlink: names per command
 NAMES_PAGE_SIZE = 100
@@ -66,24 +68,29 @@ GROUP_PERMISSION_REPLY = (
 # --- WHICH NAMES CAN BE TAKEN, AND WHAT RELEASING ONE DOES ---
 
 
-def _new_name_refusal(username: str, accid: int, chat_id: int, sender_fp: str):
-    """Why a non-admin can't take a name they don't hold yet, or None."""
-    held_for = database.get_name_hold(username)
-    if held_for and held_for != sender_fp.upper():
-        return f"❌ The username `{username}` was released recently and is kept for its previous owner. Please choose another."
-    # the previous owner of a held name gets it back whatever it reads like
-    if not held_for and (
-        is_like_reserved_username(username) or database.has_similar_name(username, chat_id, accid, sender_fp)
-    ):
-        return f"❌ The username `{username}` is too similar to a reserved or registered one. Please choose another."
-    return None
-
-
-def _change_refusal(accid: int, from_id: int, takes_new_name: bool):
-    """Count one claim change against the sender's budget and, for a new name, against everyone's."""
+def _claim_refusal(
+    username: str, accid: int, chat_id: int, from_id: int, sender_fp: str, existing_claim, logger
+):
+    """Why a non-admin can't make this claim change now, or None. A change that is allowed is counted
+    against the sender's budget and, for a name their key doesn't hold yet, against everyone's."""
+    takes_new_name = False
+    if existing_claim is None:  # not this chat's name already
+        held_for = database.get_name_hold(username)
+        if held_for is None:
+            takes_new_name = True
+            if is_like_reserved_username(username) or database.has_similar_name(username, chat_id, accid, sender_fp):
+                return f"❌ The username `{username}` is too similar to a reserved or registered one. Please choose another."
+        elif held_for != sender_fp.upper():
+            return (
+                f"❌ The username `{username}` was released recently and is kept for its previous owner."
+                " Please choose another."
+            )
+        # else: released by this key and still kept for it, whatever it reads like
     if not _link_limiter.hit((accid, from_id)):
         return "⏳ Too many username changes. Please try again later."
     if takes_new_name and not _new_name_limiter.hit("new"):
+        if _new_name_log.hit("new"):
+            logger.warning(f"Global limit of {NEW_NAMES_PER_HOUR} new usernames an hour reached: refusing new names")
         return "⏳ Too many new usernames are being registered right now. Please try again later."
     return None
 
@@ -106,7 +113,7 @@ def _withdraw_group_invite(bot, accid: int, claim: dict) -> str:
     fingerprint = identicon.parse_invite_metadata(link, light=True).get("fingerprint")
     if not fingerprint or fingerprint != dc_fingerprint.get_self_fingerprint(bot.rpc, accid):
         return ""
-    if database.is_link_shared(claim["username"], link):
+    if database.is_group_shared(claim["username"], link):
         return ""
     try:
         # the core recognises its own invite on i.delta.chat, not on a mirror domain
@@ -494,10 +501,9 @@ def link_command(bot, accid, event):
             if held >= GROUP_CLAIMS_PER_KEY:
                 reply(f"❌ You already hold {held} group usernames, which is the limit. Unlink one first.")
                 return
-            takes_new_name = existing_claim is None
-            refusal = (
-                _new_name_refusal(target_username, accid, msg.chat_id, sender_fp) if takes_new_name else None
-            ) or _change_refusal(accid, msg.from_id, takes_new_name)
+            refusal = _claim_refusal(
+                target_username, accid, msg.chat_id, msg.from_id, sender_fp, existing_claim, bot.logger
+            )
             if refusal:
                 reply(refusal)
                 return
@@ -597,10 +603,9 @@ def link_command(bot, accid, event):
                 "Copy your own invite link from your Delta Chat profile (QR code → Copy link)."
             )
             return
-        takes_new_name = existing_claim is None
-        refusal = (
-            _new_name_refusal(target_username, accid, msg.chat_id, sender_fp) if takes_new_name else None
-        ) or _change_refusal(accid, msg.from_id, takes_new_name)
+        refusal = _claim_refusal(
+            target_username, accid, msg.chat_id, msg.from_id, sender_fp, existing_claim, bot.logger
+        )
         if refusal:
             reply(refusal)
             return

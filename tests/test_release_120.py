@@ -1,4 +1,5 @@
 """Tests for v1.20.0: held names, group invite withdrawal, admin names, limits and web settings."""
+import itertools
 import os
 import re
 import stat
@@ -149,22 +150,34 @@ class TestHeldNames(Case):
 class TestGroupInviteWithdrawal(Case):
     def setUp(self):
         super().setUp()
+        # like the core: one group id per group, and a new s= token in every link it makes
+        self.tokens = itertools.count()
+        self.rpc.get_chat_securejoin_qr_code.side_effect = lambda accid, chat: SELF_INVITE if chat is None else (
+            f"https://i.delta.chat/#{SELF_FP}&v=3&x=grp{chat}&i=inv{chat}&s=tok{next(self.tokens)}"
+            "&a=bot%40example.org&g=Group"
+        )
         self.link(GROUP, ALICE, "ourgroup")
 
+    def withdrawn(self):
+        return [c.args for c in self.rpc.set_config_from_qr.call_args_list]
+
     def test_unlink_withdraws_the_invite(self):
+        link = self.claim("ourgroup")["invite_link"]
         self.assertIn("no longer works", self.unlink(GROUP, ALICE))
-        self.rpc.set_config_from_qr.assert_called_once_with(1, SELF_INVITE)
+        self.assertEqual(self.withdrawn(), [(1, formatting.to_official_invite_link(link))])
 
     def test_the_admin_unlinking_by_name_withdraws_it(self):
+        link = self.claim("ourgroup")["invite_link"]
         self.assertIn("no longer works", self.unlink(ADMIN_CHAT, ADMIN, "ourgroup"))
-        self.rpc.set_config_from_qr.assert_called_once_with(1, SELF_INVITE)
+        self.assertEqual(self.withdrawn(), [(1, formatting.to_official_invite_link(link))])
 
     def test_a_mirror_domain_link_is_withdrawn_in_its_official_form(self):
         database.set_config("invite_base_url", "https://i.mirror.example/#")
         self.link(GROUP, ALICE, "ourgroup")
-        self.assertIn("mirror.example", self.claim("ourgroup")["invite_link"])
+        link = self.claim("ourgroup")["invite_link"]
+        self.assertIn("mirror.example", link)
         self.unlink(GROUP, ALICE)
-        self.rpc.set_config_from_qr.assert_called_once_with(1, SELF_INVITE)
+        self.assertEqual(self.withdrawn(), [(1, link.replace("i.mirror.example", "i.delta.chat"))])
 
     def test_a_rename_keeps_the_invite(self):
         self.link(GROUP, ALICE, "newname")
@@ -175,10 +188,22 @@ class TestGroupInviteWithdrawal(Case):
         self.unlink(OTHER_GROUP, ADMIN)
         self.rpc.check_qr.assert_not_called()
 
-    def test_an_invite_another_name_uses_is_left_alone(self):
-        database.claim_username("alias", self.claim("ourgroup")["invite_link"], "admin_alias", owner_kind="admin")
+    def test_a_group_another_name_leads_to_keeps_its_invite(self):
+        # the admin's extra name for the same group, then the member links the group again
+        alias = self.rpc.get_chat_securejoin_qr_code(1, GROUP)
+        self.assertIn("Done", self.link(ADMIN_CHAT, ADMIN, f"alias {alias}"))
+        self.link(GROUP, ALICE, "ourgroup")
+        self.assertNotEqual(self.claim("ourgroup")["invite_link"], self.claim("alias")["invite_link"])
         self.unlink(GROUP, ALICE)
+        self.assertIsNone(self.claim("ourgroup"))
         self.rpc.set_config_from_qr.assert_not_called()
+
+    def test_another_groups_name_does_not_keep_the_invite(self):
+        # grp300 is a prefix of grp3001
+        other = self.rpc.get_chat_securejoin_qr_code(1, 3001)
+        database.claim_username("elsewhere", other, "admin_elsewhere", owner_kind="admin")
+        self.unlink(GROUP, ALICE)
+        self.assertEqual(len(self.withdrawn()), 1)
 
     def test_a_link_the_core_would_not_withdraw_is_not_applied(self):
         self.rpc.check_qr.return_value = {"kind": "askVerifyGroup"}
@@ -252,6 +277,48 @@ class TestLimits(Case):
             commands._new_name_limiter.hit("new")
         self.assertIn("Done", self.alice("myname"))
 
+    def use_up_new_names(self):
+        while commands._new_name_limiter.hit("new"):
+            pass
+
+    def test_taking_back_an_own_released_name_does_not_use_the_common_budget(self):
+        self.alice("myname")
+        self.unlink(ALICE_CHAT, ALICE)
+        self.use_up_new_names()
+        self.assertIn("Done", self.alice("myname"))
+        self.assertIn("Too many new usernames", self.alice("othername"))
+
+    def test_the_new_name_limit_is_logged_once(self):
+        self.use_up_new_names()
+        self.alice("oneone")
+        self.alice("twotwo")
+        warnings = [c.args[0] for c in self.world.bot.logger.warning.call_args_list]
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("new usernames", warnings[0])
+
+    def test_the_command_limit_is_logged_once(self):
+        logger = MagicMock()
+        for i in range(45):
+            dc_helpers.command_allowed(1, 1000 + i, 1000 + i, "/username", logger=logger)
+        logger.warning.assert_called_once()
+        self.assertIn("commands", logger.warning.call_args.args[0])
+
+    def test_the_unknown_name_limit_is_logged_once(self):
+        with self.assertLogs("security", "WARNING") as logged:
+            for _ in range(security.NOT_FOUND_GLOBAL_LIMIT + 5):
+                security.not_found_budget_used()
+        self.assertEqual(len(logged.output), 1)
+
+    def test_at_most_fifty_names_are_unlinked_at_once(self):
+        self.assertEqual(commands.BULK_UNLINK_LIMIT, 50)
+        for i in range(51):
+            database.claim_username(f"user{i:02d}", link_of(ALICE_FP), str(2000 + i))
+        names = " ".join(f"user{i:02d}" for i in range(51))
+        self.assertIn("At most 50", self.unlink(ADMIN_CHAT, ADMIN, names))
+        self.assertEqual(database.get_username_count(), 51)
+        self.unlink(ADMIN_CHAT, ADMIN, names.rsplit(" ", 1)[0])
+        self.assertEqual(database.get_username_count(), 1)
+
     def test_names_lists_pages_for_the_admin_in_private(self):
         for i in range(120):
             database.claim_username(f"user{i:03d}", link_of(ALICE_FP), str(2000 + i))
@@ -307,6 +374,29 @@ class TestCostAtScale(Case):
         self.assertLessEqual(self.connections(lambda: self.unlink(ADMIN_CHAT, ADMIN, names)), 10)
         self.assertIsNone(self.claim("seeded0"))
         self.rpc.check_qr.assert_not_called()
+
+    def test_web_lookups(self):
+        database.set_config("base_url", "https://deltachat.id")
+        client = TestClient(app)
+        paths = (
+            "/seeded1", "/seeded1/card", "/seeded1/og.svg", "/seeded1/og.png", "/api/username/seeded1",
+            "/nobody", "/nobody/card", "/nobody/og.svg", "/api/username/nobody",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                security.clear_rate_limits()
+                self.assertLessEqual(self.connections(lambda: client.get(path)), 4)
+
+    def test_the_minute_cleanup(self):
+        def cleanup():  # what bot.py's background worker does every 60 s
+            database.flush_transport_stats()
+            database.cleanup_old_records()
+            security.prune_rate_limits()
+            dc_helpers.prune_command_limits()
+
+        for i in range(200):
+            database.increment_transport_sent(f"relay{i}@example.net")
+        self.assertLessEqual(self.connections(cleanup), 3)
 
 
 class TestSimilarNames(Case):

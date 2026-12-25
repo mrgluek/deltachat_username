@@ -83,6 +83,7 @@ def reset_state():
     dc_helpers.clear_command_limits()
     commands._link_limiter.clear()
     commands._new_name_limiter.clear()
+    commands._new_name_log.clear()
     security.clear_rate_limits()
     identicon.clear_png_cache()
 

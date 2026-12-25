@@ -1,5 +1,6 @@
 import hmac
 import ipaddress
+import logging
 import os
 
 from fastapi import Request
@@ -49,6 +50,8 @@ _trusted_networks = parse_networks(os.getenv("TRUSTED_PROXIES", DEFAULT_TRUSTED_
 _ip_limiter = SlidingWindowLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
 _image_limiter = SlidingWindowLimiter(IMAGE_RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
 _not_found_limiter = SlidingWindowLimiter(NOT_FOUND_GLOBAL_LIMIT, RATE_LIMIT_WINDOW, max_keys=4)
+# that the global 404 budget is used up is logged once per window, not on every request
+_not_found_log = SlidingWindowLimiter(1, RATE_LIMIT_WINDOW, max_keys=4)
 _miss_limiter = SlidingWindowLimiter(NOT_FOUND_CLIENT_LIMIT, NOT_FOUND_CLIENT_WINDOW)
 # kept for tests and callers that look at the page limiter's table
 _ip_request_history = _ip_limiter._hits
@@ -139,7 +142,13 @@ def record_unknown_name(client_ip: str) -> None:
 def not_found_budget_used() -> bool:
     """Call when about to answer 404 for an unknown name: True means the global 404 budget of this
     window is used up and the caller should answer 429 instead."""
-    return not _not_found_limiter.hit("404")
+    if _not_found_limiter.hit("404"):
+        return False
+    if _not_found_log.hit("404"):
+        logging.getLogger(__name__).warning(
+            f"Global limit of {NOT_FOUND_GLOBAL_LIMIT} unknown names per {RATE_LIMIT_WINDOW} s reached: answering 429"
+        )
+    return True
 
 
 def clear_rate_limits():
@@ -147,6 +156,7 @@ def clear_rate_limits():
     _ip_limiter.clear()
     _image_limiter.clear()
     _not_found_limiter.clear()
+    _not_found_log.clear()
     _miss_limiter.clear()
 
 

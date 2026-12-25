@@ -14,13 +14,13 @@ No `.env` change is needed. Existing names and links keep working.
 ### Added
 - **Held Names**: a name its owner unlinks or renames is kept for the same key for 30 days (`NAME_HOLD_DAYS`), at most 5 per key (`NAME_HOLDS_PER_KEY`). A name the admin takes from somebody else is free at once.
 - **`/names`** (admin, private chat) lists registered usernames, and `/unlink` takes several names at once.
-- **Global Limits**: 40 commands a minute for all senders together (`COMMAND_GLOBAL_RATE_LIMIT`) and 30 newly taken names an hour (`NEW_NAMES_PER_HOUR`); the admin is not counted.
+- **Global Limits**: 40 commands a minute for all senders together (`COMMAND_GLOBAL_RATE_LIMIT`) and 30 newly taken names an hour (`NEW_NAMES_PER_HOUR`); the admin is not counted, nor is taking back a name your key still holds. The log says when a global limit is reached.
 - **Unknown-Name Budget per Network**: after 100 unknown names in 10 minutes from one IPv4 /24 or IPv6 /48 (`NOT_FOUND_CLIENT_LIMIT`, `NOT_FOUND_CLIENT_WINDOW`), name lookups from it get 429 until the window has passed.
 - **Optional Settings**: `ADMIN_DC_FINGERPRINT` is now passed to the container, and `PROXY_SECRET` lets the bot accept forwarded client addresses only from a proxy that sends it.
 
 ### Changed
 - **Delta Chat Core 2.73.0**: `deltachat-rpc-server` is pinned to 2.73.0 (was 2.71.0).
-- **Unlinking a Group Name** also withdraws the invite link the bot issued for that group (single name only); the next `/link` issues a new one.
+- **Unlinking a Group Name** also withdraws the invite link the bot issued for that group (single name only), unless another name leads to the same group; the next `/link` issues a new one.
 - **New Names** that read like a reserved or registered name are refused (`-` and `_`, `0`/`o`, `1`/`l`/`i`; trailing digits for reserved names). Existing names are not affected.
 - **Submitted Links** are stored with only the invite parameters, each once, and may be at most 1500 characters (`MAX_INVITE_LINK_LENGTH`).
 - **`set_admin.py --reset`** also turns `/initadmin` off until a new admin is set with `set_admin.py`; `--fingerprint` and `--email` can be given in the same call.

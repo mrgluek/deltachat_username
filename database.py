@@ -418,19 +418,30 @@ def move_to_admin_names(usernames: List[str]) -> None:
             conn.close()
 
 
-def is_link_shared(username: str, invite_link: str) -> bool:
-    """Whether another name stores the same invite (whatever the invite domain)."""
-    fragment = invite_link.partition("/#")[2]
-    if not fragment:
+def _invite_group(invite_link: str) -> Optional[tuple]:
+    """(key, group id) of a group or channel invite link, whatever its domain; None for other links."""
+    head, *query = re.split(r"[&?]", invite_link.partition("/#")[2], maxsplit=1)
+    for part in (query[0] if query else "").split("&"):
+        name, _, value = part.partition("=")
+        if name == "x" and value:
+            return re.sub(r"[^0-9A-Fa-f]", "", head).upper(), value
+    return None
+
+
+def is_group_shared(username: str, invite_link: str) -> bool:
+    """Whether another name leads to the same group or channel. The core puts a new token in every
+    link it makes, so links to one group differ: the key and the group id say which group it is."""
+    group = _invite_group(invite_link)
+    if not group:
         return False
     with _lock:
         conn = get_connection()
         try:
-            row = conn.execute(
-                "SELECT 1 FROM usernames WHERE username != ? AND instr(invite_link, ?) > 0 LIMIT 1",
-                (username.strip().lower(), "/#" + fragment),
-            ).fetchone()
-            return row is not None
+            rows = conn.execute(
+                "SELECT invite_link FROM usernames WHERE username != ? AND instr(invite_link, ?) > 0",
+                (username.strip().lower(), "x=" + group[1]),
+            ).fetchall()
+            return any(_invite_group(row[0]) == group for row in rows)
         finally:
             conn.close()
 
