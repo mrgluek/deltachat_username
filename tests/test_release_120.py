@@ -166,10 +166,38 @@ class TestGroupInviteWithdrawal(Case):
         self.assertIn("no longer works", self.unlink(GROUP, ALICE))
         self.assertEqual(self.withdrawn(), [(1, formatting.to_official_invite_link(link))])
 
-    def test_the_admin_unlinking_by_name_withdraws_it(self):
-        link = self.claim("ourgroup")["invite_link"]
-        self.assertIn("no longer works", self.unlink(ADMIN_CHAT, ADMIN, "ourgroup"))
-        self.assertEqual(self.withdrawn(), [(1, formatting.to_official_invite_link(link))])
+    def assert_unlinked_and_kept(self, reply, name="ourgroup"):
+        self.assertIn("unlinked", reply)
+        self.assertNotIn("no longer works", reply)
+        self.assertIsNone(self.claim(name))
+        self.assertEqual(self.withdrawn(), [])
+
+    def test_the_admin_unlinking_somebody_elses_name_in_the_group_keeps_the_invite(self):
+        self.assert_unlinked_and_kept(self.unlink(GROUP, ADMIN))
+
+    def test_the_admin_unlinking_somebody_elses_name_by_name_keeps_the_invite(self):
+        self.assert_unlinked_and_kept(self.unlink(ADMIN_CHAT, ADMIN, "ourgroup"))
+
+    def test_handing_over_a_name_without_a_recorded_key_keeps_the_invite(self):
+        for sender, chat, payload in ((ADMIN, GROUP, ""), (ADMIN, ADMIN_CHAT, "oldgroup")):
+            with self.subTest(payload=payload):
+                database.claim_username("oldgroup", self.claim_link(OTHER_GROUP), str(OTHER_GROUP),
+                                        owner_kind="group", owner_account_id=1)
+                where = OTHER_GROUP if chat == GROUP else chat
+                self.assert_unlinked_and_kept(self.unlink(where, sender, payload), "oldgroup")
+        self.assertIn("Done", self.link(OTHER_GROUP, EVE, "oldgroup"))
+
+    def test_the_admins_own_group_name_is_withdrawn(self):
+        for where, payload in ((OTHER_GROUP, ""), (ADMIN_CHAT, "adminsgroup")):
+            with self.subTest(payload=payload):
+                self.rpc.set_config_from_qr.reset_mock()
+                database.claim_username("adminsgroup", self.claim_link(OTHER_GROUP), str(OTHER_GROUP),
+                                        owner_kind="group", owner_fingerprint=ADMIN_FP, owner_account_id=1)
+                self.assertIn("no longer works", self.unlink(where, ADMIN, payload))
+                self.assertEqual(len(self.withdrawn()), 1)
+
+    def claim_link(self, chat):
+        return self.rpc.get_chat_securejoin_qr_code(1, chat)
 
     def test_a_mirror_domain_link_is_withdrawn_in_its_official_form(self):
         database.set_config("invite_base_url", "https://i.mirror.example/#")
@@ -184,8 +212,9 @@ class TestGroupInviteWithdrawal(Case):
         self.rpc.set_config_from_qr.assert_not_called()
 
     def test_a_link_the_bot_did_not_issue_is_left_alone(self):
-        self.link(OTHER_GROUP, ADMIN, f"custom {link_of(EVE_FP)}")
-        self.unlink(OTHER_GROUP, ADMIN)
+        database.claim_username("custom", link_of(EVE_FP), str(OTHER_GROUP), owner_kind="group",
+                                owner_fingerprint=ALICE_FP, owner_account_id=1)
+        self.assertIn("unlinked", self.unlink(OTHER_GROUP, ALICE))
         self.rpc.check_qr.assert_not_called()
 
     def test_a_group_another_name_leads_to_keeps_its_invite(self):

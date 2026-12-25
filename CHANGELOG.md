@@ -20,7 +20,7 @@ No `.env` change is needed. Existing names and links keep working.
 
 ### Changed
 - **Delta Chat Core 2.73.0**: `deltachat-rpc-server` is pinned to 2.73.0 (was 2.71.0).
-- **Unlinking a Group Name** also withdraws the invite link the bot issued for that group (single name only), unless another name leads to the same group; the next `/link` issues a new one.
+- **Unlinking a Group Name**: when the member who registered it unlinks it, the invite link the bot issued for that group is withdrawn too, unless another name leads to the same group; the next `/link` issues a new one. The admin unlinking a name they did not register keeps the link.
 - **New Names** that read like a reserved or registered name are refused (`-` and `_`, `0`/`o`, `1`/`l`/`i`; trailing digits for reserved names). Existing names are not affected.
 - **Submitted Links** are stored with only the invite parameters, each once, and may be at most 1500 characters (`MAX_INVITE_LINK_LENGTH`).
 - **`set_admin.py --reset`** also turns `/initadmin` off until a new admin is set with `set_admin.py`; `--fingerprint` and `--email` can be given in the same call.

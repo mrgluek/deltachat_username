@@ -103,10 +103,14 @@ def _removed_note(removed: list) -> str:
     return f"\n\n({label} {names} {'was' if len(removed) == 1 else 'were'} unlinked)"
 
 
-def _withdraw_group_invite(bot, accid: int, claim: dict) -> str:
-    """After a group's name was removed: withdraw the invite the bot issued for it, so that saved
-    copies of the link stop working. The next /link in the group gets a new one. Links the bot did not
-    issue, and the admin's extra names, are left alone. Returns a note for the reply."""
+def _withdraw_group_invite(bot, accid: int, claim: dict, actor_fp) -> str:
+    """After a group's name was removed by the key that registered it: withdraw the invite the bot
+    issued for it, so that saved copies of the link stop working. The next /link in the group gets a new
+    one. When the admin removes somebody else's name, or one with no recorded key (to hand it over),
+    the invite stays. Links the bot did not issue, and the admin's extra names, are left alone too.
+    Returns a note for the reply."""
+    if not _is_registrant([claim], actor_fp):
+        return ""
     link = claim.get("invite_link") or ""
     if str(claim.get("claimed_by_chat_id")).startswith("admin_") or claim.get("owner_account_id") not in (None, accid):
         return ""
@@ -154,7 +158,7 @@ def get_help_text(bot, accid: int, from_id: int) -> str:
         f"/link <name> <link> — Bind username to invite link (Group: `/link <name>`)\n"
         f"/unlink — Unlink registered username from this chat\n"
         f"In a group, only the member who registered its username (or the bot admin) can rename or unlink it.\n"
-        f"Unlinking a group's username also withdraws the invite link issued for it.\n"
+        f"When the member who registered a group's username unlinks it, its invite link is withdrawn too.\n"
         f"/donate — Support bot development ❤️\n"
         f"/help — Show this help message\n\n"
     )
@@ -744,7 +748,7 @@ def unlink_command(bot, accid, event):
         lines = [f"✅ Username `{name}` has been unlinked." for name in unlinked]
         lines += [f"✅ The hold on `{name}` has been removed." for name in freed]
         lines += [f"❌ Username `{name}` not found." for name in targets if name not in unlinked + freed]
-        note = _withdraw_group_invite(bot, accid, claim) if claim and unlinked else ""
+        note = _withdraw_group_invite(bot, accid, claim, admin_fp) if claim and unlinked else ""
         reply("\n".join(lines) + note)
         return
 
@@ -762,7 +766,7 @@ def unlink_command(bot, accid, event):
                 return
             unbound = claims[0]["username"]
             database.unlink_username(unbound, actor_fingerprint=sender_fp, by_admin=not registrant)
-            note = _withdraw_group_invite(bot, accid, claims[0])
+            note = _withdraw_group_invite(bot, accid, claims[0], sender_fp)
     else:
         sender_fp, _info = _key_of_contact(bot, accid, msg.from_id)
         unbound = database.unlink_chat_username(
