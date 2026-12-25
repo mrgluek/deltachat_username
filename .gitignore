@@ -6,6 +6,7 @@ __pycache__/
 data/
 .env.local
 .env
+*.log
 .pytest_cache/
 .venv/
 venv/

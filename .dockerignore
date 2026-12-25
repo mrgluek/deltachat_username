@@ -5,5 +5,10 @@ __pycache__
 data
 .env
 .env.local
+# written next to the sources by cron jobs and by hand on the server; not part of the image
+*.log
+.update.lock
+*.bak
+*.bak-*
 venv
 .pytest_cache

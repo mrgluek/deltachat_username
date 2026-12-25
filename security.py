@@ -1,3 +1,4 @@
+import hmac
 import ipaddress
 import os
 
@@ -14,6 +15,14 @@ IMAGE_RATE_LIMIT_REQUESTS = int(os.getenv("IMAGE_RATE_LIMIT_REQUESTS", "60"))
 # Unknown names answered with 404 across all clients per window: a dictionary run over names
 # (to find usernames and the addresses in their invite links) gets 429 once this is used up
 NOT_FOUND_GLOBAL_LIMIT = int(os.getenv("NOT_FOUND_GLOBAL_LIMIT", "300"))
+
+# Unknown names one network (IPv4 /24, IPv6 /48) may ask for per window. Past that, every name lookup
+# from it gets 429 until the window has passed
+NOT_FOUND_CLIENT_LIMIT = int(os.getenv("NOT_FOUND_CLIENT_LIMIT", "100"))
+NOT_FOUND_CLIENT_WINDOW = int(os.getenv("NOT_FOUND_CLIENT_WINDOW", "600"))  # seconds
+# Optional: when set, forwarded headers are only believed on requests carrying it in X-Proxy-Secret
+# (the reverse proxy adds it)
+PROXY_SECRET = os.getenv("PROXY_SECRET", "").strip()
 
 # Peers whose X-Forwarded-For / X-Real-IP / X-Forwarded-Host we believe. Behind the compose
 # setup the reverse proxy reaches the container from the Docker bridge gateway (a private
@@ -40,6 +49,7 @@ _trusted_networks = parse_networks(os.getenv("TRUSTED_PROXIES", DEFAULT_TRUSTED_
 _ip_limiter = SlidingWindowLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
 _image_limiter = SlidingWindowLimiter(IMAGE_RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
 _not_found_limiter = SlidingWindowLimiter(NOT_FOUND_GLOBAL_LIMIT, RATE_LIMIT_WINDOW, max_keys=4)
+_miss_limiter = SlidingWindowLimiter(NOT_FOUND_CLIENT_LIMIT, NOT_FOUND_CLIENT_WINDOW)
 # kept for tests and callers that look at the page limiter's table
 _ip_request_history = _ip_limiter._hits
 
@@ -68,6 +78,10 @@ def get_client_ip(request: Request) -> str:
     peer = get_peer_ip(request)
     if peer and not is_trusted_proxy(peer):
         return peer
+    if PROXY_SECRET and not hmac.compare_digest(
+        request.headers.get("X-Proxy-Secret", "").encode("utf-8"), PROXY_SECRET.encode("utf-8")
+    ):
+        return peer or "127.0.0.1"
     forwarded_for = request.headers.get("X-Forwarded-For")
     if forwarded_for:
         parts = [p.strip() for p in forwarded_for.split(",") if p.strip()]
@@ -102,6 +116,26 @@ def is_image_rate_limited(client_ip: str) -> bool:
     return not _image_limiter.hit(rate_limit_key(client_ip))
 
 
+def network_key(client_ip: str) -> str:
+    """The network a client is in for the unknown-name budget: IPv4 /24, IPv6 /48."""
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return client_ip
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return str(ipaddress.ip_network(f"{addr}/{24 if addr.version == 4 else 48}", strict=False))
+
+
+def is_lookup_blocked(client_ip: str) -> bool:
+    """True once the client's network has used up its unknown-name budget."""
+    return _miss_limiter.full(network_key(client_ip))
+
+
+def record_unknown_name(client_ip: str) -> None:
+    _miss_limiter.hit(network_key(client_ip))
+
+
 def not_found_budget_used() -> bool:
     """Call when about to answer 404 for an unknown name: True means the global 404 budget of this
     window is used up and the caller should answer 429 instead."""
@@ -113,6 +147,7 @@ def clear_rate_limits():
     _ip_limiter.clear()
     _image_limiter.clear()
     _not_found_limiter.clear()
+    _miss_limiter.clear()
 
 
 def prune_rate_limits():
@@ -123,3 +158,4 @@ def prune_rate_limits():
     worker to bound memory over long uptime."""
     _ip_limiter.prune()
     _image_limiter.prune()
+    _miss_limiter.prune()

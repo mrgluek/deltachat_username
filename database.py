@@ -9,6 +9,13 @@ from typing import Optional, Dict, Any, List
 DB_PATH = os.getenv("DB_PATH", "username.db")
 _lock = threading.Lock()
 
+# A name released by its owner is kept for the same key for this long (0 turns it off), so that links
+# already published under it do not start to lead somewhere else at once
+NAME_HOLD_DAYS = int(os.getenv("NAME_HOLD_DAYS", "30"))
+# At most this many released names are kept for one key; the oldest is freed first. Without a limit,
+# renaming again and again would keep any number of names out of use
+NAME_HOLDS_PER_KEY = int(os.getenv("NAME_HOLDS_PER_KEY", "5"))
+
 
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=5.0)
@@ -72,6 +79,16 @@ def init_db():
                     "UPDATE usernames SET verified = 1, owner_kind = 'admin' WHERE claimed_by_chat_id LIKE 'admin\\_%' ESCAPE '\\'"
                 )
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_usernames_owner_fp ON usernames(owner_fingerprint)')
+
+            # Released names still kept for their previous owner (see NAME_HOLD_DAYS)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS released_names (
+                    username TEXT PRIMARY KEY,
+                    owner_fingerprint TEXT NOT NULL,
+                    released_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                )
+            ''')
 
             # Pending username state table
             cursor.execute('''
@@ -296,6 +313,144 @@ def count_group_claims_by_owner(owner_fingerprint: str, exclude_chat_id: Optiona
             conn.close()
 
 
+def canonical_name(username: str) -> str:
+    """The form two names that read alike share: no separators, 0 as o, 1 and i as l."""
+    name = username.strip().lower().replace("-", "").replace("_", "")
+    return name.replace("0", "o").replace("1", "l").replace("i", "l")
+
+
+def _hold_fingerprint(row: Dict[str, Any], actor_fingerprint: Optional[str], by_admin: bool) -> Optional[str]:
+    """The key a released claim's name is kept for, or None when it is free at once: the owner's key,
+    or for an old claim without one the key of whoever releases it. A name the admin takes from somebody
+    else, and the admin's extra names (admin_<name>), are free at once."""
+    if str(row["claimed_by_chat_id"]).startswith("admin_"):
+        return None
+    owner = (row["owner_fingerprint"] or "").upper()
+    actor = (actor_fingerprint or "").upper()
+    if by_admin:
+        return owner if owner and owner == actor else None
+    return owner or actor or None
+
+
+def _release_rows(cursor, where: str, args: tuple, actor_fingerprint: Optional[str], by_admin: bool) -> List[str]:
+    """Delete the claims matching `where` in the caller's transaction and keep their names on hold.
+    Returns the released names."""
+    columns = ("username", "claimed_by_chat_id", "owner_fingerprint")
+    cursor.execute(f"SELECT {', '.join(columns)} FROM usernames WHERE {where}", args)
+    rows = [dict(zip(columns, r)) for r in cursor.fetchall()]
+    if not rows:
+        return []
+    cursor.execute(f"DELETE FROM usernames WHERE {where}", args)
+    now_ts = int(time.time())
+    held_for = set()
+    for row in rows:
+        fingerprint = _hold_fingerprint(row, actor_fingerprint, by_admin)
+        if fingerprint and NAME_HOLD_DAYS > 0:
+            cursor.execute(
+                "INSERT OR REPLACE INTO released_names (username, owner_fingerprint, released_at, expires_at)"
+                " VALUES (?, ?, ?, ?)",
+                (row["username"], fingerprint, now_ts, now_ts + NAME_HOLD_DAYS * 86400),
+            )
+            held_for.add(fingerprint)
+    for fingerprint in held_for:
+        cursor.execute(
+            "DELETE FROM released_names WHERE owner_fingerprint = ? AND username NOT IN ("
+            " SELECT username FROM released_names WHERE owner_fingerprint = ?"
+            " ORDER BY released_at DESC, rowid DESC LIMIT ?)",
+            (fingerprint, fingerprint, max(NAME_HOLDS_PER_KEY, 0)),
+        )
+    return [row["username"] for row in rows]
+
+
+def get_name_hold(username: str) -> Optional[str]:
+    """The key a released name is still kept for, or None."""
+    with _lock:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT owner_fingerprint FROM released_names WHERE username = ? AND expires_at > ?",
+                (username.strip().lower(), int(time.time())),
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+
+def has_similar_name(username: str, chat_id: str, account_id: int, owner_fingerprint: str) -> bool:
+    """Whether another owner holds (or has on hold) a different name that reads like this one.
+    The claimant's own names don't count: the ones of their key, and this chat's claims without one."""
+    name = username.strip().lower()
+    canonical = canonical_name(name)
+    fingerprint = (owner_fingerprint or "").upper()
+    scope_sql, scope_args = _owner_scope_sql(account_id)
+    with _lock:
+        conn = get_connection()
+        try:
+            conn.create_function("canonical_name", 1, canonical_name, deterministic=True)
+            row = conn.execute(
+                "SELECT 1 FROM usernames WHERE username != ? AND canonical_name(username) = ?"
+                " AND IFNULL(owner_fingerprint, '') != ?"
+                " AND NOT (owner_fingerprint IS NULL AND claimed_by_chat_id = ?" + scope_sql + ")"
+                " UNION ALL "
+                "SELECT 1 FROM released_names WHERE username != ? AND canonical_name(username) = ?"
+                " AND owner_fingerprint != ? AND expires_at > ? LIMIT 1",
+                (name, canonical, fingerprint, str(chat_id), *scope_args, name, canonical, fingerprint, int(time.time())),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+
+def move_to_admin_names(usernames: List[str]) -> None:
+    """Store claims as the admin's extra names (admin_<name>), apart from the admin chat's own claim,
+    so that a later claim in that chat does not replace them. Nothing else about them changes."""
+    if not usernames:
+        return
+    with _lock:
+        conn = get_connection()
+        try:
+            conn.executemany(
+                "UPDATE usernames SET claimed_by_chat_id = 'admin_' || username, owner_kind = 'admin' WHERE username = ?",
+                [(name,) for name in usernames],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def is_link_shared(username: str, invite_link: str) -> bool:
+    """Whether another name stores the same invite (whatever the invite domain)."""
+    fragment = invite_link.partition("/#")[2]
+    if not fragment:
+        return False
+    with _lock:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM usernames WHERE username != ? AND instr(invite_link, ?) > 0 LIMIT 1",
+                (username.strip().lower(), "/#" + fragment),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+
+def list_usernames(limit: int, offset: int = 0) -> List[Dict[str, Any]]:
+    """One page of claims, newest first."""
+    with _lock:
+        conn = get_connection()
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT username, owner_kind, verified, linked_at, owner_fingerprint FROM usernames"
+                " ORDER BY linked_at DESC, username LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
 def claim_username(
     username: str,
     invite_link: str,
@@ -306,7 +461,11 @@ def claim_username(
     owner_fingerprint: Optional[str] = None,
     owner_account_id: Optional[int] = None,
     owner_contact_id: Optional[int] = None,
+    actor_fingerprint: Optional[str] = None,
+    by_admin: bool = False,
 ) -> Dict[str, Any]:
+    """Store a claim. Other claims of the same chat are replaced; their names are in "removed" of the
+    result and are kept on hold as _hold_fingerprint() says."""
     clean_username = username.strip().lower()
     str_chat_id = str(chat_id)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -327,10 +486,14 @@ def claim_username(
             )
             row = cursor.fetchone()
             linked_at = (row[0] if row else None) or now_iso
-            cursor.execute(
-                "DELETE FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql + key_sql,
-                (str_chat_id, *scope_args, *key_args),
+            removed = _release_rows(
+                cursor,
+                "claimed_by_chat_id = ? AND username != ?" + scope_sql + key_sql,
+                (str_chat_id, clean_username, *scope_args, *key_args),
+                actor_fingerprint,
+                by_admin,
             )
+            cursor.execute("DELETE FROM released_names WHERE username = ?", (clean_username,))
             cursor.execute(
                 """
                 INSERT INTO usernames (username, invite_link, claimed_by_chat_id, updated_at, linked_at,
@@ -367,6 +530,7 @@ def claim_username(
         "owner_fingerprint": owner_fingerprint,
         "owner_account_id": owner_account_id,
         "owner_contact_id": owner_contact_id,
+        "removed": removed,
     }
 
 
@@ -443,16 +607,35 @@ def apply_sync_updates(updates: List[Dict[str, Any]]) -> int:
     return changed
 
 
-def unlink_username(username: str) -> bool:
+def unlink_username(username: str, actor_fingerprint: Optional[str] = None, by_admin: bool = False) -> bool:
     clean_username = username.strip().lower()
     with _lock:
         conn = get_connection()
         try:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM usernames WHERE username = ?", (clean_username,))
-            deleted = cursor.rowcount > 0
+            released = _release_rows(conn.cursor(), "username = ?", (clean_username,), actor_fingerprint, by_admin)
             conn.commit()
-            return deleted
+            return bool(released)
+        finally:
+            conn.close()
+
+
+def admin_unlink_usernames(usernames: List[str], actor_fingerprint: Optional[str] = None) -> tuple:
+    """The admin's removal of names, in one transaction: claims are deleted, and a name that is only on
+    hold is freed. Returns (unlinked names, names whose hold was removed)."""
+    names = list(dict.fromkeys(n.strip().lower() for n in usernames))
+    if not names:
+        return [], []
+    marks = ", ".join("?" * len(names))
+    with _lock:
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT username FROM released_names WHERE username IN ({marks})", names)
+            held = [r[0] for r in cursor.fetchall()]
+            cursor.execute(f"DELETE FROM released_names WHERE username IN ({marks})", names)
+            released = _release_rows(cursor, f"username IN ({marks})", tuple(names), actor_fingerprint, True)
+            conn.commit()
+            return released, [n for n in held if n not in released]
         finally:
             conn.close()
 
@@ -477,13 +660,13 @@ def unlink_chat_username(
             if require_key and not sender_fingerprint:
                 key_sql, key_args = " AND owner_fingerprint IS NULL AND owner_kind IS NOT 'group'", ()
             cursor.execute(
-                "SELECT username, owner_fingerprint FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql + key_sql,
+                "SELECT username FROM usernames WHERE claimed_by_chat_id = ?" + scope_sql + key_sql,
                 (str_chat_id, *scope_args, *key_args),
             )
             row = cursor.fetchone()
             if not row:
                 return None
-            cursor.execute("DELETE FROM usernames WHERE username = ?", (row[0],))
+            _release_rows(cursor, "username = ?", (row[0],), sender_fingerprint, False)
             conn.commit()
             return row[0]
         finally:
@@ -561,6 +744,16 @@ def cleanup_expired_pending(ttl_seconds: int = 600):
         try:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM pending_usernames WHERE created_at < ?", (cutoff,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def cleanup_expired_holds():
+    with _lock:
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM released_names WHERE expires_at <= ?", (int(time.time()),))
             conn.commit()
         finally:
             conn.close()
@@ -705,6 +898,7 @@ def cleanup_old_records(retention_days: int = 1) -> dict[str, int]:
     """Clean up expired pending usernames and flush transport stats."""
     flush_transport_stats()
     cleanup_expired_pending(ttl_seconds=retention_days * 86400)
+    cleanup_expired_holds()
     return {"status": "ok"}
 
 
