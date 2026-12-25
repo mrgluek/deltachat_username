@@ -164,15 +164,41 @@ def is_group_chat(bot, accid: int, chat_id: int) -> bool:
 COMMAND_RATE_LIMIT = int(os.getenv("COMMAND_RATE_LIMIT", "8"))  # per sender
 COMMAND_CHAT_RATE_LIMIT = int(os.getenv("COMMAND_CHAT_RATE_LIMIT", "20"))  # per chat, all senders together
 COMMAND_RATE_WINDOW = int(os.getenv("COMMAND_RATE_WINDOW", "60"))  # seconds
+# All senders together, the admin excepted: keeps the bot under its relay's sending limit
+COMMAND_GLOBAL_RATE_LIMIT = int(os.getenv("COMMAND_GLOBAL_RATE_LIMIT", "40"))
+# The commands this bot answers; others (another bot's in a shared group) don't use the global budget
+BOT_COMMANDS = frozenset(
+    {
+        "/help", "/donate", "/initadmin", "/username", "/link", "/unlink", "/names", "/verify", "/url",
+        "/inviteurl", "/stats", "/transports", "/addtransport", "/rmtransport", "/setprimary", "/resilient",
+    }
+)
+_global_limiter = SlidingWindowLimiter(COMMAND_GLOBAL_RATE_LIMIT, COMMAND_RATE_WINDOW)
+# that the global budget is used up is logged once per window, not on every dropped command
+_global_log = SlidingWindowLimiter(1, COMMAND_RATE_WINDOW)
 _sender_limiter = SlidingWindowLimiter(COMMAND_RATE_LIMIT, COMMAND_RATE_WINDOW)
 _chat_limiter = SlidingWindowLimiter(COMMAND_CHAT_RATE_LIMIT, COMMAND_RATE_WINDOW)
 
 
-def command_allowed(accid: int, chat_id: int, from_id: int) -> bool:
-    """Count one command of a sender against the sender's and the chat's budget."""
+def command_allowed(
+    accid: int, chat_id: int, from_id: int, command: str = "", is_admin=None, logger=None
+) -> bool:
+    """Count one command against the sender's, the chat's and the global budget. `is_admin` is only
+    asked when the global budget is used up."""
     if not _sender_limiter.hit((accid, from_id)):
         return False  # a sender over their own budget must not use up the chat's budget for the others
-    return _chat_limiter.hit((accid, chat_id))
+    if not _chat_limiter.hit((accid, chat_id)):
+        return False
+    if command not in BOT_COMMANDS or _global_limiter.hit("all"):
+        return True
+    if is_admin and is_admin():
+        return True
+    if logger and _global_log.hit("all"):
+        logger.warning(
+            f"Global limit of {COMMAND_GLOBAL_RATE_LIMIT} commands per {COMMAND_RATE_WINDOW} s reached: "
+            "not answering until the window has passed"
+        )
+    return False
 
 
 def prune_command_limits() -> None:
@@ -186,6 +212,8 @@ def prune_command_limits() -> None:
 def clear_command_limits() -> None:
     _sender_limiter.clear()
     _chat_limiter.clear()
+    _global_limiter.clear()
+    _global_log.clear()
     _other_bot_cache.clear()
 
 
@@ -228,7 +256,12 @@ def setup_custom_command_parser(bot, allowed_prefixes):
     def original_parse_command(accid: int, event) -> None:
         parse_command_unlimited(accid, event)
         # Throttle here, in front of every command handler
-        if getattr(event, "command", "") and not command_allowed(accid, event.msg.chat_id, event.msg.from_id):
+        command = getattr(event, "command", "")
+        if command and not command_allowed(
+            accid, event.msg.chat_id, event.msg.from_id, command,
+            is_admin=lambda: _is_dc_admin(bot, accid, event.msg.from_id),
+            logger=bot.logger,
+        ):
             bot.logger.debug(f"Command {event.command} from contact {event.msg.from_id} dropped: rate limit")
             event.command = ""
             event.payload = ""

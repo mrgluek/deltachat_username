@@ -803,6 +803,19 @@ def generate_og_webp_bytes(
     return webp_bytes
 
 
+_cards_dir: Optional[str] = None
+_cards_dir_lock = threading.Lock()
+
+
+def _card_directory() -> str:
+    """This process's own directory for card files: a new name each start, open to its user only."""
+    global _cards_dir
+    with _cards_dir_lock:
+        if not _cards_dir or not os.path.isdir(_cards_dir):
+            _cards_dir = tempfile.mkdtemp(prefix="deltachat_cards_")
+        return _cards_dir
+
+
 def get_or_create_card_webp_path(
     username: str, metadata: Dict[str, Any], base_url: str = "https://deltachat.id"
 ) -> Optional[str]:
@@ -821,8 +834,7 @@ def get_or_create_card_webp_path(
         if not webp_bytes:
             return None
 
-        cards_dir = os.path.join(tempfile.gettempdir(), "deltachat_cards")
-        os.makedirs(cards_dir, exist_ok=True)
+        cards_dir = _card_directory()
         file_path = os.path.join(cards_dir, f"{clean_username}-{cache_key[:12]}.webp")
         tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp_path, "wb") as f:

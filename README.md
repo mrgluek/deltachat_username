@@ -7,7 +7,7 @@ A Delta Chat bot and FastAPI web service for registering custom usernames and ge
 ## ✨ Features
 
 - 👤 **Custom Usernames**: Claim a short username (`/username myname`) for your personal profile or group chat.
-- 🔐 **Visual Cryptographic Verification**: Anti-impersonation verification displaying 10-group formatted PGP fingerprints, 5x5 symmetric Unicode block Identicons, and 5-emoji visual badges.
+- 🔐 **Key Fingerprint and Visual Key Art**: Cards show the 10-group formatted PGP fingerprint, a 5x5 symmetric Unicode block Identicon and a 5-emoji badge. The Identicon and badge are a memory aid made from a few bytes of the key: two keys can share them. To make sure whom you are writing to, compare the full fingerprint.
 - 🖼️ **Social OpenGraph & Twitter Cards**: Smart crawler detection serving rich metadata and cached dynamic PNG cards (`1200x630`) on Telegram, Discord, Twitter, WhatsApp, etc.
 - 📇 **Web Profile Cards & Avatars**: Dynamic endpoints (`/{username}/og.png`, `/{username}/avatar.svg`, and `/{username}/card`) for visual badges, QR codes, and web verification.
 - ⚡️ **Group Chat Auto-Binding**: Use `/username myname` directly inside any group chat — the bot instantly generates the group's invite URL without manual link pasting.
@@ -17,7 +17,7 @@ A Delta Chat bot and FastAPI web service for registering custom usernames and ge
 - 🛡️ **Secure Administration**: Admin rights belong to a key, not to an address. Once a fingerprint is pinned (`/initadmin` or `set_admin.py --fingerprint`), only that key is admin, whatever address it writes from; an address alone is accepted only until the first encrypted message from it pins its key.
 - ✅ **Verified Claims**: `/link` in a private chat only accepts a link that carries your own key; name, address and relays in it are replaced with what Delta Chat knows about you, so nobody can register `support` with someone else's name and address. Group names use the group's own invite link made by the bot. Cards say "Verified" only for such claims, and the lookup API answers only these. "Verified" ties the link to the claimant's key; the group or channel name in it and the profile name the claimant chose are still their own text. A few names (`admin`, `support`, `deltachat`, ...) are reserved for the admin (`RESERVED_USERNAMES` adds more).
 - 🔮 **ArcaneChat Admin Groups**: Invite links of ArcaneChat admin groups (`z=` parameter) are supported and shown as groups, marked **ArcaneChat only** in the chat card, `/link` reply, web page (no auto-redirect; the "Open in ArcaneChat" button is an `openpgp4fpr:` link that opens the installed app directly), social preview cards and the API (`"arcanechat_only": true`). They open only in [ArcaneChat](https://arcanechat.me); Delta Chat would open a 1:1 chat with the inviter. The link is never rewritten when its owner writes to the bot.
-- 🤝 **Lookup API for Bots** (`GET /api/username/<name>`): returns `{username, type, arcanechat_only, display_name, url, invite_link}` as JSON, or 404 `{"error": "not_found"}`. `url` is the short link, `invite_link` the invite on `i.delta.chat` (the same link `/username` sends), which Delta Chat apps open directly without a browser. Bouncer Bot uses it to point people to a mentioned user who is not in the group. Only verified claims are answered; an unverified one is `not_found`. `invite_link` holds the owner's address and relays, like every Delta Chat invite link. Shares the 10 requests/minute per client limit with profile pages (an IPv6 client is one /64); when many unknown names are asked for across all clients, it answers 429 `{"error": "rate_limited"}`.
+- 🤝 **Lookup API for Bots** (`GET /api/username/<name>`): returns `{username, type, arcanechat_only, display_name, url, invite_link}` as JSON, or 404 `{"error": "not_found"}`. `url` is the short link, `invite_link` the invite on `i.delta.chat` (the same link `/username` sends), which Delta Chat apps open directly without a browser. Bouncer Bot uses it to point people to a mentioned user who is not in the group. Only verified claims are answered; an unverified one is `not_found`. `invite_link` holds the owner's address and relays, like every Delta Chat invite link. Shares the 10 requests/minute per client limit with profile pages (an IPv6 client is one /64); when many unknown names are asked for across all clients, or by one network, it answers 429 `{"error": "rate_limited"}`.
 - 📡 **Multi-Transport**: Configure backup transports and see which relay the core sends through (`/transports`).
 
 ---
@@ -60,7 +60,7 @@ docker compose up -d
 
 ### 4. Claim Administrative Ownership
 
-Send `/initadmin` to the bot in a private message in Delta Chat to complete admin identity verification.
+Send `/initadmin` to the bot in a private message in Delta Chat to complete admin identity verification. Do this right after the first start, or set `ADMIN_DC_FINGERPRINT` in `.env` before it. `set_admin.py --reset` clears the admin and turns `/initadmin` off until a new address or fingerprint is set with `set_admin.py`.
 
 ### 5. Updates
 
@@ -80,10 +80,11 @@ Releasing: merge, then `git tag -a vX.Y.Z -m "..." <commit> && git push origin v
 |---|---|---|
 | `/username` | All | Check your current chat's registered username and short link. |
 | `/username <name>` | All | Look up short link for any registered username. |
-| `/link <name> <url>` | Private | Bind custom username & invite link (replaces old username if present). |
+| `/link <name> <url>` | Private | Bind custom username & invite link (replaces old username if present). The admin can hold several names: each name with a link that is not the admin's own is kept separately. |
 | `/link <name>` | Group | Auto-generate group invite link and bind username (renaming: the member who registered it, or the admin). |
 | `/unlink` | All | Unlink registered username from current chat (in a group: the member who registered it, or the admin). |
-| `/unlink <name>` | Admin | Force-unlink a registered username. |
+| `/unlink <name> [<name> …]` | Admin | Force-unlink registered usernames (up to 50); also removes the hold on a released name. |
+| `/names [page]` | Admin (Private) | List registered usernames, newest first, 100 per page. |
 | `/verify <name>` | Admin | Mark a claim as verified by hand (for claims from before 1.19.0 that the sync cannot verify). |
 | `/help` | All | Show command help and bot info. |
 | `/donate` | All | Support bot development. |
@@ -95,7 +96,11 @@ Releasing: merge, then `git tag -a vX.Y.Z -m "..." <commit> && git push origin v
 | `/addtransport <uri/creds>` | Admin (Private) | Add a backup mail transport relay. |
 | `/rmtransport <addr>` | Admin | Remove a configured mail transport. |
 
-Limits: a sender gets 8 commands a minute (20 per chat); over that the bot stays silent. `/link` changes are limited to 10 an hour per sender, and one key can hold 3 group usernames. In a group, `/link <name>` is the only form for non-admins. Only the key that made a claim in a private chat can change or remove it. A group's username can be renamed or unlinked only by the member who registered it and by the bot admin; a group username with no recorded key (registered before 1.19.0, or by the admin) is managed by the admin only. To hand it to a member, the admin sends `/unlink` in the group and the member sends `/link <name>`. See `.env.example` for all settings.
+Limits: a sender gets 8 commands a minute (20 per chat), all senders together 40 a minute (the admin excepted); over that the bot stays silent. `/link` changes are limited to 10 an hour per sender, newly taken names to 30 an hour for all senders together, and one key can hold 3 group usernames. In a group, `/link <name>` is the only form for non-admins. Only the key that made a claim in a private chat can change or remove it. A group's username can be renamed or unlinked only by the member who registered it and by the bot admin; a group username with no recorded key (registered before 1.19.0, or by the admin) is managed by the admin only. To hand it to a member, the admin sends `/unlink` in the group and the member sends `/link <name>`. See `.env.example` for all settings.
+
+**Releasing a name.** A name its owner unlinks or renames is kept for the same key for 30 days (at most 5 names per key); others can't take it in that time, and the admin can free it with `/unlink <name>`. A name the admin takes from somebody else is free at once. When the member who registered a group's name unlinks it, the invite link the bot issued for the group is withdrawn too, so copies of that direct link stop working; the next `/link` issues a new one. The link is kept when the admin unlinks a name they did not register (for example to hand it to a member), on a rename, and while another name leads to the same group.
+
+**New names** can't read like a reserved or registered one: `-` and `_`, `0`/`o` and `1`/`l`/`i` don't make a different name, and for reserved names neither do trailing digits. Names registered before keep working.
 
 Relay selection and failover are handled by the Delta Chat core (2.61+): it keeps sending through the relay that last worked and moves to the next one only if it cannot connect, so the relay used for sending can differ from the account's main address. `/transports` shows which relay that is, the core's send queue, and per relay the incoming status, the last received message and mailbox storage. The former `/setprimary` and `/resilient` commands are deprecated and only reply with this explanation.
 
@@ -118,6 +123,10 @@ Add to your `/etc/caddy/Caddyfile`:
 ```caddy
 deltachat.id, d.gluek.info {
     reverse_proxy 127.0.0.1:8080
+    # with PROXY_SECRET in .env:
+    # reverse_proxy 127.0.0.1:8080 {
+    #     header_up X-Proxy-Secret <the same value>
+    # }
 }
 
 www.deltachat.id {

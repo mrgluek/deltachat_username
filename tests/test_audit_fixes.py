@@ -74,7 +74,7 @@ class World:
 def reset_state():
     database.init_db()
     conn = database.get_connection()
-    for table in ("usernames", "config", "pending_usernames"):
+    for table in ("usernames", "config", "pending_usernames", "released_names"):
         conn.execute(f"DELETE FROM {table}")
     conn.commit()
     conn.close()
@@ -82,6 +82,8 @@ def reset_state():
     dc_fingerprint.forget_self_fingerprint()
     dc_helpers.clear_command_limits()
     commands._link_limiter.clear()
+    commands._new_name_limiter.clear()
+    commands._new_name_log.clear()
     security.clear_rate_limits()
     identicon.clear_png_cache()
 
@@ -478,7 +480,8 @@ class TestWebLimits(unittest.TestCase):
         client = TestClient(app)
         codes = []
         for i in range(security.NOT_FOUND_GLOBAL_LIMIT + 20):
-            security._ip_limiter.clear()  # a botnet: every request comes from a fresh address
+            security._ip_limiter.clear()  # every request comes from a fresh address
+            security._miss_limiter.clear()
             codes.append(client.get(f"/api/username/name{i}").status_code)
         self.assertEqual(codes.count(404), security.NOT_FOUND_GLOBAL_LIMIT)
         self.assertEqual(codes[-1], 429)

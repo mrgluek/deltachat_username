@@ -11,8 +11,10 @@ import identicon
 from security import (
     get_client_ip,
     is_image_rate_limited,
+    is_lookup_blocked,
     is_rate_limited,
     not_found_budget_used,
+    record_unknown_name,
 )
 from formatting import (
     BASE_URL,
@@ -21,9 +23,11 @@ from formatting import (
     generate_qr_data_uri,
     to_official_invite_link,
     to_openpgp4fpr_link,
+    validate_username_format,
 )
 
-app = FastAPI(title="Delta Chat Username Service")
+# No API schema pages: they would answer ahead of /{username}
+app = FastAPI(title="Delta Chat Username Service", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.get("/favicon.ico")
@@ -257,12 +261,14 @@ def api_username_lookup(username: str, request: Request):
     for the group, or was set by the admin); an unverified one is "not_found" here, as the name,
     address and type in it are whatever the claimant typed. The invite link holds the owner's
     address (`a=`) and relays, as every Delta Chat invite link does."""
-    if is_rate_limited(get_client_ip(request)):
+    client_ip = get_client_ip(request)
+    if is_lookup_blocked(client_ip) or is_rate_limited(client_ip):
         return JSONResponse({"error": "rate_limited"}, status_code=429, headers={"Retry-After": "60"})
 
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
     if not claim or not claim.get("invite_link") or not claim.get("verified"):
+        _count_unknown_name(client_ip, clean_username)
         if not_found_budget_used():
             return JSONResponse({"error": "rate_limited"}, status_code=429, headers={"Retry-After": "60"})
         return JSONResponse({"error": "not_found"}, status_code=404)
@@ -286,7 +292,7 @@ def redirect_username(username: str, request: Request):
 
     # Rate Limit Check (10 requests per minute per IP)
     client_ip = get_client_ip(request)
-    if is_rate_limited(client_ip):
+    if is_lookup_blocked(client_ip) or is_rate_limited(client_ip):
         html = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -449,6 +455,7 @@ def redirect_username(username: str, request: Request):
 """
         return HTMLResponse(content=html, status_code=200)
 
+    _count_unknown_name(client_ip, clean_username)
     if not_found_budget_used():
         return HTMLResponse(
             content="""<!DOCTYPE html><html><head><title>429 Too Many Requests</title></head><body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;padding:50px;"><h1>429 - Too Many Requests</h1><p>Please wait a minute before trying again.</p></body></html>""",
@@ -489,9 +496,16 @@ def redirect_username(username: str, request: Request):
     return HTMLResponse(content=html, status_code=404)
 
 
-def _image_gate_after_limit(claim):
-    """404 for an unknown name (counted against the global 404 budget, then 429), else None."""
+def _count_unknown_name(client_ip: str, name: str) -> None:
+    # a name that can't be registered (favicon.png, wp-login.php) says nothing about which names exist
+    if validate_username_format(name)[0]:
+        record_unknown_name(client_ip)
+
+
+def _image_gate_after_limit(claim, client_ip: str, name: str):
+    """404 for an unknown name (counted against the unknown-name budgets, then 429), else None."""
     if not claim or not claim.get("invite_link"):
+        _count_unknown_name(client_ip, name)
         if not_found_budget_used():
             return Response(status_code=429, headers={"Retry-After": "60"})
         return Response(status_code=404)
@@ -509,11 +523,12 @@ def _cacheable_image(request: Request, body: bytes, media_type: str):
 
 @app.get("/{username}/og.png")
 def get_username_og_png(username: str, request: Request):
-    if is_image_rate_limited(get_client_ip(request)):
+    client_ip = get_client_ip(request)
+    if is_lookup_blocked(client_ip) or is_image_rate_limited(client_ip):
         return Response(status_code=429, headers={"Retry-After": "60"})
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
-    gate = _image_gate_after_limit(claim)
+    gate = _image_gate_after_limit(claim, client_ip, clean_username)
     if gate is not None:
         return gate
 
@@ -529,11 +544,12 @@ def get_username_og_png(username: str, request: Request):
 @app.get("/{username}/og.svg")
 @app.get("/{username}/avatar.svg")
 def get_username_avatar_svg(username: str, request: Request):
-    if is_image_rate_limited(get_client_ip(request)):
+    client_ip = get_client_ip(request)
+    if is_lookup_blocked(client_ip) or is_image_rate_limited(client_ip):
         return Response(status_code=429, headers={"Retry-After": "60"})
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
-    gate = _image_gate_after_limit(claim)
+    gate = _image_gate_after_limit(claim, client_ip, clean_username)
     if gate is not None:
         return gate
 
@@ -547,7 +563,7 @@ def get_username_avatar_svg(username: str, request: Request):
 @app.get("/{username}/card", response_class=HTMLResponse)
 def get_username_card_page(username: str, request: Request):
     client_ip = get_client_ip(request)
-    if is_rate_limited(client_ip):
+    if is_lookup_blocked(client_ip) or is_rate_limited(client_ip):
         return HTMLResponse(
             content="""<!DOCTYPE html><html><head><title>429 Too Many Requests</title></head><body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;padding:50px;"><h1>429 - Too Many Requests</h1><p>Please wait a minute before trying again.</p></body></html>""",
             status_code=429,
@@ -556,7 +572,7 @@ def get_username_card_page(username: str, request: Request):
 
     clean_username = username.strip().lower()
     claim = database.get_username_claim(clean_username)
-    gate = _image_gate_after_limit(claim)
+    gate = _image_gate_after_limit(claim, client_ip, clean_username)
     if gate is not None:
         return gate
 

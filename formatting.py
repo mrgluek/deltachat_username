@@ -1,4 +1,5 @@
 import base64
+import functools
 import io
 import os
 import re
@@ -175,6 +176,22 @@ def is_reserved_username(username: str) -> bool:
     return name in RESERVED_USERNAMES or name in extra
 
 
+def is_like_reserved_username(username: str) -> bool:
+    """Whether a name reads like a reserved one: separators, trailing digits and the look-alikes 0/o
+    and 1/l/i don't make it a different name, nor does joining reserved words (support-team)."""
+    name = username.strip().lower()
+    extra = {n.strip().lower() for n in os.getenv("RESERVED_USERNAMES", "").split(",") if n.strip()}
+    reserved = {database.canonical_name(n) for n in RESERVED_USERNAMES | extra}
+
+    def reads_reserved(word: str) -> bool:
+        return any(database.canonical_name(w) in reserved for w in (word, word.rstrip("0123456789").rstrip("-_")))
+
+    parts = [p for p in re.split(r"[-_]+", name) if p]
+    if reads_reserved(name):
+        return True
+    return any(not p.isdigit() for p in parts) and all(p.isdigit() or reads_reserved(p) for p in parts)
+
+
 def validate_username_format(username: str) -> tuple[bool, str]:
     """Validate username rules: length >= 3, alphanumeric with underscores/hyphens."""
     clean = username.strip()
@@ -189,6 +206,29 @@ def validate_username_format(username: str) -> tuple[bool, str]:
             "Username can only contain letters, numbers, underscores, and hyphens (3 to 32 characters).",
         )
     return (True, "")
+
+
+# A longer link is not one an app made; its QR code would be slow to build
+MAX_INVITE_LINK_LENGTH = int(os.getenv("MAX_INVITE_LINK_LENGTH", "1500"))
+
+# The parameters of an invite link. Anything else a sender adds is not stored
+INVITE_LINK_PARAMS = ("v", "x", "j", "i", "s", "a", "r", "n", "g", "b", "z")
+
+
+def normalize_invite_link(url: str) -> str:
+    """The link with its key as plain hex and each known parameter once (the first non-empty value,
+    which is the one the pages show). Values stay as they were encoded."""
+    prefix, mark, fragment = url.partition("/#")
+    if not mark:
+        return url
+    head, *rest = re.split(r"[&?]", fragment, maxsplit=1)
+    params: dict = {}
+    for part in (rest[0] if rest else "").split("&"):
+        key, equals, value = part.partition("=")
+        if equals and key in INVITE_LINK_PARAMS and not params.get(key):
+            params[key] = value
+    fingerprint = re.sub(r"[^0-9A-Fa-f]", "", head).upper()
+    return prefix + "/#" + "&".join([fingerprint] + [f"{k}={v}" for k, v in params.items()])
 
 
 def validate_invite_link(url: str) -> bool:
@@ -231,6 +271,8 @@ def extract_invite_link(text: str) -> str:
     return match.group(0) if match else ""
 
 
+# A QR code is pure Python work of tens of milliseconds; a page asks for the same one again and again
+@functools.lru_cache(maxsize=256)
 def generate_qr_data_uri(text: str) -> str:
     """Generate a base64 Data URI for a QR code image."""
     if not qrcode or not text:

@@ -56,6 +56,7 @@ from commands import (
     username_command,
     link_command,
     unlink_command,
+    names_command,
     verify_command,
     on_new_message,
     url_command,

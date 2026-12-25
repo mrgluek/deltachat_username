@@ -20,6 +20,8 @@ services:
       - DB_PATH=/app/data/username.db
       - BASE_URL=https://deltachat.id
       - INVITE_BASE_URL=https://i.deltachat.id/#
+      # Set in .env (optional): the admin's key, so that only that key can ever be the admin
+      - ADMIN_DC_FINGERPRINT
       - DISPLAY_NAME
       - STATUS_TEXT
       - AVATAR_PATH
@@ -30,9 +32,17 @@ services:
       - RATE_LIMIT_WINDOW
       - IMAGE_RATE_LIMIT_REQUESTS
       - NOT_FOUND_GLOBAL_LIMIT
+      - NOT_FOUND_CLIENT_LIMIT
+      - NOT_FOUND_CLIENT_WINDOW
+      - PROXY_SECRET
       - COMMAND_RATE_LIMIT
       - COMMAND_CHAT_RATE_LIMIT
       - COMMAND_RATE_WINDOW
+      - COMMAND_GLOBAL_RATE_LIMIT
+      - NEW_NAMES_PER_HOUR
+      - NAME_HOLD_DAYS
+      - NAME_HOLDS_PER_KEY
+      - MAX_INVITE_LINK_LENGTH
       - LINK_CHANGES_PER_HOUR
       - GROUP_CLAIMS_PER_KEY
       - CARD_QUEUE_LIMIT

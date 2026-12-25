@@ -37,6 +37,14 @@ class SlidingWindowLimiter:
             self._hits[key] = stamps
             return True
 
+    def full(self, key: Hashable) -> bool:
+        """Whether the key is over its budget now; records nothing."""
+        if self.limit <= 0:
+            return False
+        cutoff = time.monotonic() - self.window
+        with self._lock:
+            return sum(1 for t in self._hits.get(key, ()) if t > cutoff) >= self.limit
+
     def _prune_locked(self, cutoff: float) -> None:
         for key in [k for k, v in self._hits.items() if not v or max(v) <= cutoff]:
             del self._hits[key]
